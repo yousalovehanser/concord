@@ -61,13 +61,30 @@ jobs:
             # OpenWrt 的 /lib/ld-musl-aarch64.so.1 可以直接跑。
             #
             # BoringSSL 有 C++ 部分，动态链接会额外要 libstdc++.so.6，而 OpenWrt 默认
-            # 不带（会报 "Error loading shared library libstdc++.so.6"）。所以把
-            # libstdc++ / libgcc 静态链进去：产物只依赖 musl 的 libc.so。
-            ls -l /usr/lib/libstdc++.a /usr/lib/gcc/*/*/libstdc++.a 2>/dev/null || true
-            export RUSTFLAGS="-C target-feature=-crt-static \
-                              -C link-arg=-static-libstdc++ \
-                              -C link-arg=-static-libgcc"
+            # 不带（会报 "Error loading shared library libstdc++.so.6"）。
+            #
+            # 注意：-C link-arg=-static-libstdc++ 是无效的！GCC 只会对「g++ 自己自动
+            # 追加的那次 -lstdc++」应用该开关；cargo 是把 -lstdc++ 显式写进链接行，
+            # 位置还在 link-arg 之前，ld 照样按默认 -Bdynamic 选 .so。实测 NEEDED 里
+            # 依旧出现 libstdc++.so.6 就是这个原因。
+            #
+            # 真正的做法是「搜索路径优先」：造一个只装 .a 的目录放在 -L 最前面。
+            # ld 在 -L 目录里先看到 libstdc++.a 就直接用，不会再回系统目录找 .so。
+            mkdir -p /opt/slib
+            cp /usr/lib/libstdc++.a /opt/slib/
+            # libgcc 的异常展开部分对应 libgcc_eh.a，共享库名是 libgcc_s.so.1，
+            # 直接给一个 libgcc_s.a 让 -lgcc_s 也能被静态满足（失败就退回动态+随包）。
+            for f in /usr/lib/gcc/*/*/libgcc_eh.a; do [ -f "$f" ] && cp "$f" /opt/slib/libgcc_s.a; done
+            ls -l /opt/slib
+            export RUSTFLAGS="-C target-feature=-crt-static -L/opt/slib"
             cargo build --release --locked -p concord-desktop
+
+            # 兜底：无论静态化成功与否，都把 musl 版运行库放在产物旁边一起发出去。
+            # 万一 NEEDED 仍含 libstdc++/libgcc_s，路由器上把这两个 .so 放到
+            # /usr/lib/concord 并用 LD_LIBRARY_PATH 指过去即可启动。
+            cp -L /usr/lib/libstdc++.so.6 /src/target/release/libstdc++.so.6
+            cp -L /usr/lib/libgcc_s.so.1   /src/target/release/libgcc_s.so.1
+            ls -l /src/target/release/libstdc++.so.6 /src/target/release/libgcc_s.so.1
           '
 
       - name: Inspect artifact
@@ -75,17 +92,23 @@ jobs:
           B=src/target/release/concord
           file "$B" || true
           ls -lh "$B"
-          echo "--- NEEDED（应只有 libc.so，绝不能出现 libstdc++/libgcc_s）---"
+          echo "--- NEEDED ---"
           readelf -d "$B" | grep NEEDED || true
-          echo "--- 动态依赖（应为 not a dynamic executable，或仅依赖 musl）---"
-          ldd "$B" || true
+          if readelf -d "$B" | grep -q 'libstdc++\|libgcc_s'; then
+            echo "::notice::libstdc++/libgcc_s 仍是动态依赖，随包的 .so 必须一起部署（用 LD_LIBRARY_PATH）"
+          else
+            echo "::notice::静态化成功：产物只依赖 musl libc，可单文件运行"
+          fi
           echo "--- sha256 ---"
           sha256sum "$B"
 
       - uses: actions/upload-artifact@v4
         with:
           name: concord-arm64-musl
-          path: src/target/release/concord
+          path: |
+            src/target/release/concord
+            src/target/release/libstdc++.so.6
+            src/target/release/libgcc_s.so.1
           if-no-files-found: error
 
 # ---------------------------------------------------------------------------
