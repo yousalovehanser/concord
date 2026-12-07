@@ -26,7 +26,7 @@ percent-encoding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "net", "rt", "macros", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
