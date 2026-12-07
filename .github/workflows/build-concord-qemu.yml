@@ -1,0 +1,48 @@
+name: build-concord-arm64-qemu
+
+# ubuntu-24.04-arm 排队过久时的兜底：在 x86 runner 上用 qemu 用户态模拟 arm64，
+# 跑同一个 alpine 编译脚本。产物与原流程等价，只是慢 3-5 倍。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout concord
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: main
+          path: src
+
+      - name: Register arm64 binfmt
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
+
+      - name: Build in Alpine (qemu arm64)
+        run: |
+          docker run --rm --platform linux/arm64 -v "$PWD/src:/src" -w /src \
+            -e CARGO_TERM_COLOR=always \
+            alpine:3.22 sh /src/.github/ci/build-in-alpine.sh
+
+      - name: Inspect artifact
+        run: |
+          B=src/target/release/concord
+          file "$B" || true
+          ls -lh "$B"
+          readelf -d "$B" | grep NEEDED || true
+          sha256sum "$B"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concord-arm64-musl-qemu
+          path: |
+            src/target/release/concord
+            src/target/release/libgcc_s.so.1
+          if-no-files-found: error
