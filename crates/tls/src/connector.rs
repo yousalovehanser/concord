@@ -173,6 +173,7 @@ impl TlsConnector {
             .client_fingerprint
             .map(ClientFingerprint::resolve_random)
             .filter(|fp| *fp != ClientFingerprint::None);
+        let mut alpn: Vec<String> = options.alpn.clone();
         if let Some(requested) = requested {
             let (used, warning) = requested.effective();
             if let Some(warning) = warning {
@@ -181,24 +182,39 @@ impl TlsConnector {
             let spec = used
                 .spec()
                 .ok_or_else(|| TlsError::Config(format!("no hello for fingerprint {used}")))?;
-            let connector = BoringConnector::new(
-                spec,
-                policy,
-                &options.alpn,
-                client_auth,
-                options.ech_config_list.clone(),
-            )?;
-            return Ok(Self {
-                server_name,
-                engine: Engine::Boring(connector),
-                fingerprint: Some(used),
-                ech: None,
-                retry,
-            });
+            // The browser hellos pin the TLS1.3 suites to AES-first, and BoringSSL offers no
+            // API to reorder them, so `CONCORD_TLS13_CHACHA` cannot take effect on that path.
+            // Sending the rustls hello instead trades the fingerprint for the cheap cipher;
+            // ALPN still follows the preset so the server sees what it expects. REALITY and
+            // JLS returned above and never reach this.
+            if crate::policy::chacha_first() {
+                warn_once(
+                    requested,
+                    "CONCORD_TLS13_CHACHA is set: sending the rustls hello with ChaCha20 \
+                     first instead of the browser fingerprint (ALPN kept)",
+                );
+                if alpn.is_empty() {
+                    alpn = spec.alpn.iter().map(|proto| (*proto).to_owned()).collect();
+                }
+            } else {
+                let connector = BoringConnector::new(
+                    spec,
+                    policy,
+                    &options.alpn,
+                    client_auth,
+                    options.ech_config_list.clone(),
+                )?;
+                return Ok(Self {
+                    server_name,
+                    engine: Engine::Boring(connector),
+                    fingerprint: Some(used),
+                    ech: None,
+                    retry,
+                });
+            }
         }
 
-        let alpn = options
-            .alpn
+        let alpn = alpn
             .iter()
             .map(|proto| proto.as_bytes().to_vec())
             .collect();
