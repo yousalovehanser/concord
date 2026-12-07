@@ -72,9 +72,12 @@ jobs:
             # ld 在 -L 目录里先看到 libstdc++.a 就直接用，不会再回系统目录找 .so。
             mkdir -p /opt/slib
             cp /usr/lib/libstdc++.a /opt/slib/
-            # libgcc 的异常展开部分对应 libgcc_eh.a，共享库名是 libgcc_s.so.1，
-            # 直接给一个 libgcc_s.a 让 -lgcc_s 也能被静态满足（失败就退回动态+随包）。
-            for f in /usr/lib/gcc/*/*/libgcc_eh.a; do [ -f "$f" ] && cp "$f" /opt/slib/libgcc_s.a; done
+            # 千万别把 libgcc_eh.a 改名成 libgcc_s.a 塞进这里！rustc 会给每个
+            # crate（包括 build script）都加 -lgcc_s，静态版 libgcc_eh.a 里的
+            # unwind-dw2-btree 要 __aarch64_swp8_acq_rel（libatomic 内建），
+            # 一旦被选中就是全场 link 失败：
+            #   undefined reference to `__aarch64_swp8_acq_rel'
+            # libgcc_s.so.1 只有 ~100KB，直接随包发更省事。
             ls -l /opt/slib
             export RUSTFLAGS="-C target-feature=-crt-static -L/opt/slib"
             cargo build --release --locked -p concord-desktop
