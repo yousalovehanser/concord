@@ -18,6 +18,16 @@ pub fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into()).boxed_unsync()
 }
 
+/// A file the dashboard directory holds: the caller names the type, since it knows
+/// the extension; nothing else about the response differs from a JSON one.
+pub fn file(bytes: impl Into<Bytes>, mime: &'static str) -> Response<Body> {
+    let mut response = Response::new(full(bytes));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    response
+}
+
 pub fn empty(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(full(Bytes::new()));
     *response.status_mut() = status;
