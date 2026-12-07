@@ -45,7 +45,7 @@ jobs:
             # clang-dev 提供 libclang.so —— boring 的 bindgen 0.72 硬性要求，缺了会 panic:
             #   "Unable to find libclang"
             # go 只被 crates/tsnet(Tailscale) 需要，缺了会自动跳过。
-            apk add --no-cache build-base cmake ninja perl clang clang-dev llvm-dev \
+            apk add --no-cache build-base g++ cmake ninja perl clang clang-dev llvm-dev \
                           pkgconf git curl bash linux-headers
             # Alpine 把 libclang.so.* 放在 /usr/lib，bindgen 不会自己去找
             export LIBCLANG_PATH=/usr/lib
@@ -59,15 +59,24 @@ jobs:
             #   "could not be opened: Dynamic loading not supported"
             # 改成动态 musl（-crt-static 关闭）后 build script 与产物都是动态链接，
             # OpenWrt 的 /lib/ld-musl-aarch64.so.1 可以直接跑。
-            export RUSTFLAGS="-C target-feature=-crt-static"
+            #
+            # BoringSSL 有 C++ 部分，动态链接会额外要 libstdc++.so.6，而 OpenWrt 默认
+            # 不带（会报 "Error loading shared library libstdc++.so.6"）。所以把
+            # libstdc++ / libgcc 静态链进去：产物只依赖 musl 的 libc.so。
+            ls -l /usr/lib/libstdc++.a /usr/lib/gcc/*/*/libstdc++.a 2>/dev/null || true
+            export RUSTFLAGS="-C target-feature=-crt-static \
+                              -C link-arg=-static-libstdc++ \
+                              -C link-arg=-static-libgcc"
             cargo build --release --locked -p concord-desktop
           '
 
       - name: Inspect artifact
         run: |
           B=src/target/release/concord
-          file "$B"
+          file "$B" || true
           ls -lh "$B"
+          echo "--- NEEDED（应只有 libc.so，绝不能出现 libstdc++/libgcc_s）---"
+          readelf -d "$B" | grep NEEDED || true
           echo "--- 动态依赖（应为 not a dynamic executable，或仅依赖 musl）---"
           ldd "$B" || true
           echo "--- sha256 ---"
