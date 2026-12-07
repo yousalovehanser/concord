@@ -1,0 +1,78 @@
+name: build-concord-arm64-musl
+
+# 产出 OpenWrt / ZWRT (aarch64, musl) 可直接运行的静态 concord。
+# 上游 concord-net/concord 没有任何 release 资产，必须自编。
+#
+# 为什么在 arm64 runner 里用 Alpine 容器编译：
+#   concord 同时依赖 aws-lc-rs(CMake) 与 BoringSSL(CMake+Perl+Clang)，
+#   纯 Rust 编不出来；走「原生 aarch64 + 原生 musl」可以完全避开交叉编译。
+#
+# 触发：Actions 页面手动 Run workflow，或 push tag。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "concord 的分支 / 标签 / commit"
+        required: false
+        default: main
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # ubuntu-24.04-arm = 原生 arm64（公开仓库免费）
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout concord
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}   # 自己的 fork，方便以后加 ZTE 定制
+          ref: ${{ github.event.inputs.ref || github.ref_name }}
+          path: src
+
+      - name: Build in Alpine (native aarch64 + musl)
+        run: |
+          docker run --rm -v "$PWD/src:/src" -w /src alpine:3.22 sh -c '
+            set -eu
+            # build-base=musl-gcc; cmake/ninja/perl 是 BoringSSL 与 AWS-LC 的构建依赖;
+            # clang 是 aws-lc-rs 的默认 C 编译器。go 只被 crates/tsnet(Tailscale) 需要，缺了会自动跳过。
+            apk add --no-cache build-base cmake ninja perl clang llvm-dev git curl bash linux-headers
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            rustc -vV
+            echo "--- building ---"
+            cargo build --release --locked -p concord-desktop
+          '
+
+      - name: Inspect artifact
+        run: |
+          B=src/target/release/concord
+          file "$B"
+          ls -lh "$B"
+          echo "--- 动态依赖（应为 not a dynamic executable，或仅依赖 musl）---"
+          ldd "$B" || true
+          echo "--- sha256 ---"
+          sha256sum "$B"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concord-arm64-musl
+          path: src/target/release/concord
+          if-no-files-found: error
+
+# ---------------------------------------------------------------------------
+# 备选：当 ubuntu-24.04-arm 不可用（例如私有仓库没有 arm 额度），
+# 用 ubuntu-latest + qemu 用户态模拟，结果等价，速度约 1/5：
+#
+#   - name: Build under qemu
+#     run: |
+#       docker run --privileged --rm tonistiigi/binfmt --install arm64
+#       docker run --rm --platform linux/arm64 -v "$PWD/src:/src" -w /src \
+#         alpine:3.22 sh -c '...同上...'
+# ---------------------------------------------------------------------------
