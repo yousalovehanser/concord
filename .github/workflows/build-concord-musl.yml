@@ -54,6 +54,12 @@ jobs:
             . "$HOME/.cargo/env"
             rustc -vV
             echo "--- building ---"
+            # musl 静态目标不提供 dlopen，而 boring-sys 的构建脚本要用 bindgen 去
+            # dlopen libclang.so，静态链接下 clang-sys 会报
+            #   "could not be opened: Dynamic loading not supported"
+            # 改成动态 musl（-crt-static 关闭）后 build script 与产物都是动态链接，
+            # OpenWrt 的 /lib/ld-musl-aarch64.so.1 可以直接跑。
+            export RUSTFLAGS="-C target-feature=-crt-static"
             cargo build --release --locked -p concord-desktop
           '
 
