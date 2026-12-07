@@ -24,8 +24,42 @@ const BROWSER_NAMES: [&str; 10] = [
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     PROVIDER
-        .get_or_init(|| Arc::new(prefer_hybrid(rustls_aws_lc::default_provider())))
+        .get_or_init(|| {
+            Arc::new(prefer_chacha(prefer_hybrid(
+                rustls_aws_lc::default_provider(),
+            )))
+        })
         .clone()
+}
+
+/// `CONCORD_TLS13_CHACHA=1` puts TLS1.3 ChaCha20-Poly1305 ahead of the AES suites.
+///
+/// A Cortex-A53 has no AES instructions, so its software AES-GCM runs about six times
+/// slower than ChaCha20; reordering the offer lets a server that supports both pick the
+/// cheap one. The AES suites stay in the list, so a server that only does AES still gets a
+/// working handshake instead of `NoCipherSuitesInCommon`.
+pub(crate) fn chacha_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CONCORD_TLS13_CHACHA")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn prefer_chacha(mut provider: rustls::crypto::CryptoProvider) -> rustls::crypto::CryptoProvider {
+    if chacha_first() {
+        // Stable sort: ChaCha20 to the front, every other suite keeps its order.
+        provider.cipher_suites.sort_by_key(|suite| {
+            u8::from(suite.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        });
+    }
+    provider
 }
 
 /// mihomo's TLS servers pick X25519MLKEM768 whenever it is listed, so offering it without its
