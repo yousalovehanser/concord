@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::timeout;
 
 use crate::http::{
-    Body, ConfigSource, Object, bad_request, empty, error, json, not_found, query, segments,
+    Body, ConfigSource, Object, bad_request, empty, error, file, json, not_found, query, segments,
     statuses, unsupported,
 };
 use crate::patch::Patch;
@@ -75,6 +76,7 @@ impl Routes {
                 empty(StatusCode::NO_CONTENT)
             }
             (&Method::GET, ["dns", "query"]) => self.dns_query(&request).await,
+            (&Method::GET, ["ui", rest @ ..]) => self.ui(rest).await,
             (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
             (
                 _,
@@ -98,6 +100,39 @@ impl Routes {
         let structured = query(request.uri(), "format").as_deref() == Some("structured");
         let values = stream::logs(&self.control, level, structured).await;
         stream::respond(request, values, &self.sessions)
+    }
+
+    /// `external-ui`: the bundle mihomo serves at `/ui`, read from the directory beside the
+    /// profile. A name the bundle does not hold falls back to `index.html`, because every
+    /// dashboard routes on the client; a name that climbs out of the directory never lands.
+    async fn ui(&self, rest: &[&str]) -> Response<Body> {
+        let Some(root) = ui_root() else {
+            return not_found();
+        };
+        if rest
+            .iter()
+            .any(|part| *part == ".." || part.contains('\\') || part.contains('/'))
+        {
+            return not_found();
+        }
+        let mut wanted = root.clone();
+        for part in rest {
+            wanted.push(part);
+        }
+        if wanted.is_dir() {
+            wanted.push("index.html");
+        }
+        let (path, body) = match tokio::fs::read(&wanted).await {
+            Ok(body) => (wanted, body),
+            Err(_) => {
+                let index = root.join("index.html");
+                match tokio::fs::read(&index).await {
+                    Ok(body) => (index, body),
+                    Err(_) => return not_found(),
+                }
+            }
+        };
+        file(body, mime_of(&path))
     }
 
     async fn catalog(&self) -> Option<Catalog> {
@@ -623,6 +658,43 @@ const GEO_KINDS: [&str; 3] = ["MMDB", "ASN", "GEOSITE"];
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
 const GROUP_DELAY_CONCURRENCY: u32 = 10;
+
+/// Where `external-ui` points. mihomo reads the relative name off the directory it was started
+/// with, so the shell resolves it and hands the absolute path in; without that word the working
+/// directory's `ui` answers, which is what a bare `external-ui: ui` means.
+fn ui_root() -> Option<PathBuf> {
+    match std::env::var_os("CONCORD_UI_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => std::env::current_dir()
+            .ok()
+            .map(|dir| dir.join("ui"))
+            .filter(|dir| dir.is_dir()),
+    }
+}
+
+/// The type a dashboard file is served as, by extension: bundles name their assets by hash, so
+/// the suffix is the only hint there is.
+fn mime_of(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()).unwrap_or_default() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
 
 fn method_not_allowed() -> Response<Body> {
     empty(StatusCode::METHOD_NOT_ALLOWED)
