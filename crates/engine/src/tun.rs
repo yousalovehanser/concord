@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,11 +146,26 @@ fn ids<T: Copy + Into<u32>>(ids: &[T]) -> Vec<IdRange> {
     ids.iter().map(|id| IdRange::single((*id).into())).collect()
 }
 
-/// `parseTun`: the device takes the first address of the fake-ip range.
+/// `parseTun`: the device takes its address from the fake-ip range, but the one the pool keeps
+/// as its gateway rather than the network address, so the two never disagree: `FakeIpPool` hands
+/// out from `base + 4` and leaves `base + 1` alone (`crates/dns/src/fakeip.rs`).
 pub(crate) fn inet4_of(fake_ip_range: Option<IpCidr>) -> Option<Prefix> {
     match fake_ip_range {
-        Some(range) => Prefix::new(range.addr, 30),
+        Some(range) => Prefix::new(gateway_of(&range), 30),
         None => Prefix::parse(DEFAULT_INET4),
+    }
+}
+
+/// The network address of `range` plus one, host bits cleared first, as `FakeIpPool::with_size`
+/// computes its gateway: `198.18.0.0/15` and `198.18.0.1/15` both name `198.18.0.1`.
+fn gateway_of(range: &IpCidr) -> IpAddr {
+    match range.addr {
+        IpAddr::V6(_) => range.addr,
+        IpAddr::V4(addr) => {
+            let host_bits = 32u32.saturating_sub(u32::from(range.prefix).min(32));
+            let span = 1u32.checked_shl(host_bits).map_or(u32::MAX, |low| low - 1);
+            IpAddr::V4(Ipv4Addr::from((u32::from(addr) & !span).saturating_add(1)))
+        }
     }
 }
 
