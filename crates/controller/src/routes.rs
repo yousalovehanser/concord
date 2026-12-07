@@ -117,7 +117,7 @@ impl Routes {
         }
         let mut wanted = root.clone();
         for part in rest {
-            wanted.push(part);
+            wanted.push(*part);
         }
         if wanted.is_dir() {
             wanted.push("index.html");
