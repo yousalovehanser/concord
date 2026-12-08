@@ -200,3 +200,93 @@ fn reusable(error: &concord_zxsec::Error) -> bool {
     ));
     !matches!(error, Error::Unavailable | Error::Hardware(_))
 }
+
+fn note_once(message: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("{message}");
+    }
+}
+
+/// Per-suite packet protection: SEC for the payload, aws-lc for header protection.
+struct SecQuic {
+    /// The suite's original algorithm, kept for header protection and its sample length.
+    inner: &'static dyn Algorithm,
+    algorithm: &'static aead::Algorithm,
+    zx: ZxAlgorithm,
+}
+
+impl Algorithm for SecQuic {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn PacketKey> {
+        let bytes = key.as_ref();
+        match aead::UnboundKey::new(self.algorithm, bytes) {
+            Ok(unbound) => Box::new(SecPacketKey::new(
+                aead::LessSafeKey::new(unbound),
+                bytes,
+                iv,
+                self.zx,
+            )),
+            Err(_) => Box::new(FailingKey),
+        }
+    }
+
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn HeaderProtectionKey> {
+        self.inner.header_protection_key(key)
+    }
+
+    fn aead_key_len(&self) -> usize {
+        self.algorithm.key_len()
+    }
+}
+
+/// Rebuild every AES TLS1.3 suite so its QUIC packet keys go through SEC.
+///
+/// The suite's `aead_alg` is left alone: the record layer already has its own SEC hook in
+/// [`crate::ciphers`], and the fingerprint backends build their ClientHello outside rustls.
+pub(crate) fn prefer_sec(
+    mut provider: rustls::crypto::CryptoProvider,
+) -> rustls::crypto::CryptoProvider {
+    if !concord_zxsec::available() {
+        return provider;
+    }
+
+    let mut replaced = 0usize;
+    for slot in provider.cipher_suites.iter_mut() {
+        let SupportedCipherSuite::Tls13(suite) = *slot else {
+            continue;
+        };
+        let (algorithm, zx) = match suite.common.suite {
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => (&aead::AES_128_GCM, ZxAlgorithm::Aes128Gcm),
+            CipherSuite::TLS13_AES_256_GCM_SHA384 => (&aead::AES_256_GCM, ZxAlgorithm::Aes256Gcm),
+            _ => continue,
+        };
+        let Some(inner) = suite.quic else {
+            continue;
+        };
+        // Rustls keeps the negotiated suite for the life of a connection and both fields are
+        // `&'static`, so these have to outlive the provider.
+        let quic: &'static dyn Algorithm = &*Box::leak(Box::new(SecQuic {
+            inner,
+            algorithm,
+            zx,
+        }));
+        let rebuilt: &'static Tls13CipherSuite = &*Box::leak(Box::new(Tls13CipherSuite {
+            common: CipherSuiteCommon {
+                suite: suite.common.suite,
+                hash_provider: suite.common.hash_provider,
+                confidentiality_limit: suite.common.confidentiality_limit,
+            },
+            hkdf_provider: suite.hkdf_provider,
+            aead_alg: suite.aead_alg,
+            quic: Some(quic),
+        }));
+        *slot = SupportedCipherSuite::Tls13(rebuilt);
+        replaced += 1;
+    }
+
+    if replaced > 0 {
+        eprintln!("[zxsec] QUIC packet protection on SEC for {replaced} AES suites");
+    }
+    provider
+}
