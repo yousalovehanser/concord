@@ -55,7 +55,12 @@
 #define ZXSEC_MAX_LANES 8U
 #define ZXSEC_ARENA_REQUEST (2U * 1024U * 1024U)
 #define ZXSEC_TAG_LEN 16U
-#define ZXSEC_AAD_RESERVE 64U
+/* The device accepts AAD of 0..128 bytes, so the AAD window in front of the payload has to
+ * be that wide. It used to be 64: a QUIC Initial that carries a Retry token has a header
+ * longer than that (flags + version + connection ids + token + length), and the payload
+ * copy then landed on top of the AAD tail, which the device reported as an authentication
+ * failure on an otherwise valid packet. */
+#define ZXSEC_AAD_RESERVE 128U
 #define ZXSEC_OP_ALIGN 64U
 
 /* Off by default: the scrub costs ~9% of every op, and the arena is a private
@@ -285,7 +290,8 @@ static int zxsec_aead(uint8_t dir, uint32_t sess, const uint8_t *nonce,
 
 	if (nonce == NULL || buf == NULL || tag == NULL)
 		return -EINVAL;
-	if (aad_len > 128U || len > ZX_SEC_MAX_DATA_LEN - ZXSEC_TAG_LEN)
+	if (aad_len > ZXSEC_AAD_RESERVE ||
+	    len > ZX_SEC_MAX_DATA_LEN - ZXSEC_TAG_LEN)
 		return -EMSGSIZE;
 	if (aad_len > 0 && aad == NULL)
 		return -EINVAL;
