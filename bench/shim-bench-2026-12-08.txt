@@ -1,0 +1,66 @@
+# zx_sec_shim: global mutex vs lane-partitioned arena
+
+Date: 2026-12-08
+Device: ZX279133, /dev/zx279133-sec (PD0 mux), ImmortalWrt 25.12
+Host: 192.168.2.11, production core 567131bb running alongside (44 sessions open)
+
+## Why this benchmark exists
+
+The end-to-end A/B of the two cores cannot show this change. On
+2026-12-08 the 0.1x nodes handed us 0.13-0.33 MB/s while the core could
+still encode 30 MB/s of CPU work, so the SEC device sat idle between
+packets and both cores measured the same within noise. To isolate the
+shim, `tools/shim_bench.c` links `crates/zxsec/c/zx_sec_shim.c` directly
+and drives `zxsec_aead_seal/open` in a tight loop. CI compiles that same
+harness twice (`shim_old`, `shim_new`), once against the shim's previous
+commit and once against HEAD, so the only variable is the shim.
+
+Both variants pay the same per-op `memcpy` from a template, because
+`open()` consumes its own output.
+
+## 1250 B payload (QUIC packet)
+
+| threads | old seal | old open | new seal | new open | new speedup |
+|--------:|---------:|---------:|---------:|---------:|------------:|
+| 1       | 26174 ns | 25691 ns | 25189 ns | 21147 ns | 1.21x (open) |
+| 2       | 26568 ns | 25789 ns | 14786 ns | 14515 ns | 1.78x |
+| 4       | 26605 ns | 25420 ns | 13510 ns | 13345 ns | 1.90x |
+| 8       | 27215 ns | 26084 ns | 13483 ns | 13120 ns | 1.99x |
+
+Aggregate throughput, 4 threads: old 47.0 MB/s -> new 92.5 MB/s.
+
+## 16384 B payload (TLS record)
+
+| threads | old seal  | old open  | new seal  | new open  | new speedup |
+|--------:|----------:|----------:|----------:|----------:|------------:|
+| 1       | 259847 ns | 259903 ns | 246350 ns | 247924 ns | 1.05x |
+| 2       | 264104 ns | 261394 ns | 137004 ns | 146098 ns | 1.79x |
+| 4       | 262634 ns | 264000 ns | 116666 ns | 116242 ns | 2.26x |
+
+Aggregate throughput, 4 threads: old 62.2 MB/s -> new 140.4 MB/s.
+
+## Reading
+
+1. The old shim is flat in the thread count -- 26 us at 1 thread, 27 us at
+   8. That is the signature of a single process-global mutex held across
+   the ioctl: adding cores adds queueing, not throughput.
+2. The new shim scales to 4 threads and stops. 8 threads add nothing
+   (13483 ns vs 13510 ns), so the ceiling is the single PD0 submission
+   queue, not the lane count. Eight lanes is therefore more than enough;
+   four would have been equally correct.
+3. Single-thread gain is only 5-20%, and it comes from removing the
+   per-op scrub plus the memcpy of the scrub, not from the lock. A
+   single connection gets almost nothing from this change.
+4. Multi-connection is where it lands: 1.9x at 1250 B, 2.26x at 16 KiB.
+   The router normally holds 44 sessions for a household of clients; that
+   is the regime where every connection used to queue behind one op.
+
+## Still on the table
+
+Batching (`ZX_SEC_IOC_SUBMIT_BATCH` with count > 1) measured 5.9 us/op
+against 12.7 us single-op on the raw ioctl path, i.e. another 2x on top.
+It is not reachable from `PacketKey`, which sees one packet at a time;
+it needs quinn's transmit loop to accumulate datagrams before encrypting.
+At 1250 B the shim already reaches 93 MB/s, well above any WAN link this
+box will see, so the payoff today would be latency under many concurrent
+flows rather than headline throughput.
