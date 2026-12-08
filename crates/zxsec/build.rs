@@ -11,6 +11,8 @@ fn main() {
     cc::Build::new()
         .file("c/zx_sec_shim.c")
         .include("c")
+        // O_CLOEXEC is not visible under strict -std=c11 on glibc (musl defines it anyway).
+        .define("_GNU_SOURCE", None)
         .flag_if_supported("-std=c11")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
