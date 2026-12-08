@@ -1021,6 +1021,7 @@ dependencies = [
  "concord-engine",
  "concord-platform",
  "concord-proto",
+ "concord-tls",
  "concord-zxsec",
  "concord-test-support",
  "futures-util",

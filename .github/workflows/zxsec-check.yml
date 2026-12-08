@@ -17,7 +17,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: zxsec-check
-      - name: cargo check (tls + proxy)
+      # 锁文件先过一遍：arm64 那条线是 cargo build --locked，锁文件没同步就会在
+      # 编译到一半时以 exit 101 结束，白等十分钟。metadata 只解析依赖图，秒级返回。
+      - name: Cargo.lock is in sync
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      # controller 与 desktop 也要查：只查 tls/proxy 时，controller 里的一个笔误
+      # 要到 arm64 构建才发现。
+      - name: cargo check (tls + proxy + controller)
         run: |
           set -o pipefail
-          cargo check -p concord-tls -p concord-proxy 2>&1 | tail -80
+          cargo check --locked -p concord-tls -p concord-proxy -p concord-controller 2>&1 | tail -80
