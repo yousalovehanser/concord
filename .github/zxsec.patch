@@ -1,0 +1,927 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 696badc..068e2f4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1519,6 +1519,7 @@ dependencies = [
+  "concord-common",
+  "concord-platform",
+  "concord-test-support",
++ "concord-zxsec",
+  "flate2",
+  "h2",
+  "hex",
+@@ -1637,6 +1638,13 @@ dependencies = [
+  "tracing",
+ ]
+ 
++[[package]]
++name = "concord-zxsec"
++version = "0.1.0"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "concurrent-queue"
+ version = "2.5.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 574f649..2ddeeb4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,6 +8,7 @@ members = [
+     "crates/tsnet",
+     "crates/net",
+     "crates/tls",
++    "crates/zxsec",
+     "crates/transport",
+     "crates/quic",
+     "crates/mesh",
+@@ -51,6 +52,7 @@ concord-tsnet = { path = "crates/tsnet" }
+ concord-platform = { path = "crates/platform" }
+ concord-net = { path = "crates/net" }
+ concord-tls = { path = "crates/tls" }
++concord-zxsec = { path = "crates/zxsec" }
+ concord-transport = { path = "crates/transport" }
+ concord-quic = { path = "crates/quic" }
+ concord-proxy = { path = "crates/proxy" }
+@@ -83,6 +85,7 @@ arc-swap = "1.9.3"
+ dashmap = "6"
+ socket2 = { version = "0.6.5", features = ["all"] }
+ libc = "0.2"
++cc = "1"
+ rustix = "1"
+ libloading = "0.9"
+ tikv-jemallocator = { version = "0.7.0", default-features = false }
+diff --git a/crates/tls/Cargo.toml b/crates/tls/Cargo.toml
+index be5778d..c7682c9 100644
+--- a/crates/tls/Cargo.toml
++++ b/crates/tls/Cargo.toml
+@@ -18,6 +18,7 @@ fuzzing = []
+ [dependencies]
+ concord-common = { workspace = true, features = ["io"] }
+ concord-platform = { workspace = true }
++concord-zxsec = { workspace = true }
+ async-trait = { workspace = true }
+ tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
+ tokio-util = { workspace = true }
+diff --git a/crates/tls/src/ciphers.rs b/crates/tls/src/ciphers.rs
+index 44e2690..966d3f0 100644
+--- a/crates/tls/src/ciphers.rs
++++ b/crates/tls/src/ciphers.rs
+@@ -5,6 +5,7 @@
+ use std::io;
+ 
+ use aws_lc_rs::aead;
++use concord_zxsec::Session as ZxSecSession;
+ use rustls::crypto::cipher::{
+     InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter, Nonce,
+     OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, make_tls12_aad,
+@@ -56,6 +57,17 @@ fn nonce(iv: &Iv, seq: u64) -> aead::Nonce {
+     aead::Nonce::assume_unique_for_key(Nonce::new(iv, seq).0)
+ }
+ 
++fn zxsec_session(algorithm: &'static aead::Algorithm, key_bytes: &[u8]) -> Option<ZxSecSession> {
++    let algorithm = if std::ptr::eq(algorithm, &aead::AES_128_GCM) {
++        concord_zxsec::Algorithm::Aes128Gcm
++    } else if std::ptr::eq(algorithm, &aead::AES_256_GCM) {
++        concord_zxsec::Algorithm::Aes256Gcm
++    } else {
++        return None;
++    };
++    ZxSecSession::new(algorithm, key_bytes).ok()
++}
++
+ fn record_len(len: usize) -> Result<[u8; 2], rustls::Error> {
+     u16::try_from(len)
+         .map(u16::to_be_bytes)
+@@ -65,6 +77,7 @@ fn record_len(len: usize) -> Result<[u8; 2], rustls::Error> {
+ /// RFC 8446 5.2.
+ struct Tls13Cipher {
+     key: aead::LessSafeKey,
++    sec: Option<ZxSecSession>,
+     iv: Iv,
+ }
+ 
+@@ -77,6 +90,7 @@ pub(crate) fn tls13_sealer(
+ ) -> io::Result<Box<dyn MessageEncrypter>> {
+     Ok(Box::new(Tls13Cipher {
+         key: key(algorithm, key_bytes)?,
++        sec: zxsec_session(algorithm, key_bytes),
+         iv,
+     }))
+ }
+@@ -86,8 +100,10 @@ impl Tls13Cipher {
+         let prk = prk_from_secret(suite.hash(), secret);
+         let key_bytes = expand_label(&prk, "key", &[], suite.key_len());
+         let iv = expand_label(&prk, "iv", &[], NONCE_LEN);
++        let algorithm = suite.algorithm();
+         Ok(Tls13Cipher {
+-            key: key(suite.algorithm(), &key_bytes)?,
++            key: key(algorithm, &key_bytes)?,
++            sec: zxsec_session(algorithm, &key_bytes),
+             iv: Iv::copy(&iv),
+         })
+     }
+@@ -104,12 +120,28 @@ impl MessageEncrypter for Tls13Cipher {
+         payload.extend_from_chunks(&msg.payload);
+         payload.extend_from_slice(&[u8::from(msg.typ)]);
+         let [hi, lo] = record_len(total)?;
+-        let aad = aead::Aad::from([u8::from(ContentType::ApplicationData), 3, 3, hi, lo]);
+-        let tag = self
+-            .key
+-            .seal_in_place_separate_tag(nonce(&self.iv, seq), aad, payload.as_mut())
++        let aad = [u8::from(ContentType::ApplicationData), 3, 3, hi, lo];
++        let nonce = nonce(&self.iv, seq);
++        let nonce_bytes: [u8; NONCE_LEN] = nonce
++            .as_ref()
++            .try_into()
+             .map_err(|_| rustls::Error::EncryptError)?;
+-        payload.extend_from_slice(tag.as_ref());
++        let tag = match self.sec.as_mut() {
++            Some(sec) => {
++                let mut tag = [0u8; TAG_LEN];
++                sec.seal(&nonce_bytes, &aad, payload.as_mut(), &mut tag)
++                    .map_err(|_| rustls::Error::EncryptError)?;
++                tag
++            }
++            None => self
++                .key
++                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), payload.as_mut())
++                .map_err(|_| rustls::Error::EncryptError)?
++                .as_ref()
++                .try_into()
++                .map_err(|_| rustls::Error::EncryptError)?,
++        };
++        payload.extend_from_slice(&tag);
+         Ok(OutboundOpaqueMessage::new(
+             ContentType::ApplicationData,
+             ProtocolVersion::TLSv1_2,
+@@ -130,13 +162,36 @@ impl MessageDecrypter for Tls13Cipher {
+     ) -> Result<InboundPlainMessage<'a>, rustls::Error> {
+         let [hi, lo] = record_len(msg.payload.len()).map_err(|_| rustls::Error::DecryptError)?;
+         let [major, minor] = u16::from(msg.version).to_be_bytes();
+-        let aad = aead::Aad::from([u8::from(msg.typ), major, minor, hi, lo]);
+-        let plain = self
+-            .key
+-            .open_in_place(nonce(&self.iv, seq), aad, &mut msg.payload)
+-            .map_err(|_| rustls::Error::DecryptError)?
+-            .len();
+-        msg.payload.truncate(plain);
++        let aad = [u8::from(msg.typ), major, minor, hi, lo];
++        let nonce = nonce(&self.iv, seq);
++        let nonce_bytes: [u8; NONCE_LEN] = nonce
++            .as_ref()
++            .try_into()
++            .map_err(|_| rustls::Error::DecryptError)?;
++        match self.sec.as_mut() {
++            Some(sec) => {
++                if msg.payload.len() < TAG_LEN {
++                    return Err(rustls::Error::DecryptError);
++                }
++                let split = msg.payload.len() - TAG_LEN;
++                {
++                    let (ciphertext, tag) = msg.payload.split_at_mut(split);
++                    let mut tag_bytes = [0u8; TAG_LEN];
++                    tag_bytes.copy_from_slice(tag);
++                    sec.open(&nonce_bytes, &aad, ciphertext, &tag_bytes)
++                        .map_err(|_| rustls::Error::DecryptError)?;
++                }
++                msg.payload.truncate(split);
++            }
++            None => {
++                let plain = self
++                    .key
++                    .open_in_place(nonce, aead::Aad::from(aad), &mut msg.payload)
++                    .map_err(|_| rustls::Error::DecryptError)?
++                    .len();
++                msg.payload.truncate(plain);
++            }
++        }
+         msg.into_tls13_unpadded_message()
+     }
+ }
+diff --git a/crates/zxsec/Cargo.toml b/crates/zxsec/Cargo.toml
+new file mode 100644
+index 0000000..3f747a7
+--- /dev/null
++++ b/crates/zxsec/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "concord-zxsec"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++license.workspace = true
++publish.workspace = true
++description = "ZX279133 SEC hardware AES-GCM backend for Concord"
++repository.workspace = true
++links = "zx279133_sec"
++
++[build-dependencies]
++cc = { workspace = true }
++
++# This crate owns a small FFI boundary; do not inherit workspace lint policy.
++[lints]
+diff --git a/crates/zxsec/build.rs b/crates/zxsec/build.rs
+new file mode 100644
+index 0000000..9b2a08b
+--- /dev/null
++++ b/crates/zxsec/build.rs
+@@ -0,0 +1,19 @@
++fn main() {
++    println!("cargo:rerun-if-changed=c/zx_sec_shim.c");
++    println!("cargo:rerun-if-changed=c/zx279133_sec.h");
++
++    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
++        || std::env::var_os("ZXSEC_SKIP_C_BUILD").is_some()
++    {
++        return;
++    }
++
++    cc::Build::new()
++        .file("c/zx_sec_shim.c")
++        .include("c")
++        .flag_if_supported("-std=c11")
++        .flag_if_supported("-Wall")
++        .flag_if_supported("-Wextra")
++        .flag_if_supported("-Werror")
++        .compile("zx279133_sec_shim");
++}
+diff --git a/crates/zxsec/c/zx279133_sec.h b/crates/zxsec/c/zx279133_sec.h
+new file mode 100644
+index 0000000..63f7234
+--- /dev/null
++++ b/crates/zxsec/c/zx279133_sec.h
+@@ -0,0 +1,171 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Userspace zero-copy offload UAPI for ZTE ZX279133/ZX279132 BTTL SEC
++ * adaptive hardware queue (PD1..PD3 dedicated or PD0 mux, /dev/zx279133-sec)
++ */
++#ifndef _UAPI_LINUX_ZX279133_SEC_H
++#define _UAPI_LINUX_ZX279133_SEC_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define ZX_SEC_DEV_NAME		"zx279133-sec"
++#define ZX_SEC_DEV_PATH		"/dev/zx279133-sec"
++#define ZX_SEC_ABI_VERSION	1U
++#define ZX_SEC_IOC_MAGIC	'Z'
++
++#define ZX_SEC_DIR_ENCRYPT	0U
++#define ZX_SEC_DIR_DECRYPT	1U
++
++#define ZX_SEC_MAX_BATCH	64U
++#define ZX_SEC_MAX_KEY_SIZE	64U
++#define ZX_SEC_MAX_SESSIONS	256U
++#define ZX_SEC_DEFAULT_SLOT_SZ	65536U
++#define ZX_SEC_MAX_DATA_LEN	65280U
++#define ZX_SEC_MIN_ARENA_SIZE	65536U
++#define ZX_SEC_DEF_ARENA_SIZE	(1024U * 1024U)
++#define ZX_SEC_MAX_ARENA_SIZE	(4U * 1024U * 1024U)
++
++enum zx_sec_alg {
++	ZX_SEC_ALG_NONE		= 0,
++	ZX_SEC_ALG_AES_128_GCM	= 1,
++	ZX_SEC_ALG_AES_256_GCM	= 2,
++	ZX_SEC_ALG_AES_128_CCM	= 3,
++	ZX_SEC_ALG_AES_128_CTR	= 4,
++	ZX_SEC_ALG_AES_256_CTR	= 5,
++	ZX_SEC_ALG_AES_128_CBC	= 6,
++	ZX_SEC_ALG_AES_256_CBC	= 7,
++	ZX_SEC_ALG_SM4_128_CBC	= 8,
++	ZX_SEC_ALG_SM4_128_CTR	= 9,
++	ZX_SEC_ALG_HMAC_SHA256	= 10,
++	ZX_SEC_ALG_HMAC_SM3	= 11,
++	ZX_SEC_ALG_AES_192_GCM	= 12,
++	ZX_SEC_ALG_AES_192_CTR	= 13,
++	ZX_SEC_ALG_AES_192_CBC	= 14,
++	ZX_SEC_ALG_DES_CBC	= 15,
++	ZX_SEC_ALG_3DES_CBC	= 16,
++	ZX_SEC_ALG_AES_128_ECB	= 17,
++	ZX_SEC_ALG_AES_192_ECB	= 18,
++	ZX_SEC_ALG_AES_256_ECB	= 19,
++	ZX_SEC_ALG_SM4_128_ECB	= 20,
++	ZX_SEC_ALG_MAX
++};
++
++#define ZX_SEC_ALG_BIT(alg)	(1ULL << (alg))
++
++/* Optional per-op flags in struct zx_sec_op.flags */
++#define ZX_SEC_OP_F_SEP_DST	(1U << 0) /* write output to dst_off instead of in-place data_off */
++
++/**
++ * struct zx_sec_info - BTTL SEC userspace queue capabilities & WC arena geometry
++ * @abi_version:   ZX_SEC_ABI_VERSION (1)
++ * @queue_id:      Hardware BTTL SEC PD queue index bound to userspace
++ *                 (1..3 = dedicated hardware queue PD1..PD3; 0 = shared PD0 mux)
++ * @queue_depth:   Max in-flight hardware descriptors per direction
++ *                 (1016 in 2Q, 504 in 4Q, 1020 in 1Q-Mux)
++ * @max_batch:     Max operations per ZX_SEC_IOC_SUBMIT_BATCH call (64)
++ * @arena_size:    Per-fd Write-Combining mmap arena size in bytes
++ * @slot_size:     Recommended per-slot stride in arena (65536 bytes)
++ * @max_op_len:    Max single-op payload length in bytes (65280 bytes)
++ * @max_sessions:  Total hardware-resident session key slots (256)
++ * @alg_mask:      Supported algorithm bitmask (ZX_SEC_ALG_BIT(ZX_SEC_ALG_*))
++ */
++struct zx_sec_info {
++	__u32 abi_version;
++	__u32 queue_id;
++	__u32 queue_depth;
++	__u32 max_batch;
++	__u32 arena_size;
++	__u32 slot_size;
++	__u32 max_op_len;
++	__u32 max_sessions;
++	__u64 alg_mask;
++};
++
++/**
++ * struct zx_sec_arena_req - Optional pre-mmap arena size configuration
++ * @size:  in: requested byte size (page-aligned, 64 KiB .. 4 MiB);
++ *         out: allocated per-fd WC arena byte size
++ * @flags: reserved, must be 0
++ */
++struct zx_sec_arena_req {
++	__u32 size;
++	__u32 flags;
++};
++
++/**
++ * struct zx_sec_sess_req - Hardware-resident session key allocation request
++ * @alg:     in: enum zx_sec_alg
++ * @key_len: in: key byte length (8/16/24/32 for ciphers, 1..64 for HMAC)
++ * @sess_id: out: allocated session handle (0 .. ZX_SEC_MAX_SESSIONS - 1)
++ * @flags:   in: reserved, must be 0
++ * @key:     in: raw key material (forward & inverse keys are pre-expanded into
++ *               Queue 1 ctxStatic DDR once; zero key copy on subsequent packets)
++ */
++struct zx_sec_sess_req {
++	__u32 alg;
++	__u32 key_len;
++	__u32 sess_id;
++	__u32 flags;
++	__u8  key[ZX_SEC_MAX_KEY_SIZE];
++};
++
++/**
++ * struct zx_sec_op - Single zero-copy crypto operation descriptor (64 bytes)
++ * @sess_id:     in: resident session handle from ZX_SEC_IOC_ALLOC_SESS
++ * @dir:         in: ZX_SEC_DIR_ENCRYPT (0) or ZX_SEC_DIR_DECRYPT (1)
++ * @tag_len:     in: AEAD ICV / HMAC digest length in bytes (0 for skciphers)
++ * @aad_len:     in: AEAD AAD length in bytes (0 .. 128 for GCM, 0 .. 126 for CCM)
++ * @data_off:    in: byte offset in WC mmap arena for input payload
++ *                   (for AEAD decrypt, [ciphertext (payload_len) | tag (tag_len)]
++ *                    must be contiguous at data_off)
++ * @dst_off:     in: output byte offset in WC mmap arena when
++ *                   (flags & ZX_SEC_OP_F_SEP_DST); ignored for in-place ops
++ * @aad_off:     in: byte offset in WC mmap arena for AAD when aad_len > 0
++ * @payload_len: in: plaintext/cipher body byte length (excludes tag_len & aad_len)
++ * @flags:       in: ZX_SEC_OP_F_* bitmask (0 = in-place at data_off)
++ * @status:      out: per-op completion code (0 = OK, -EBADMSG = auth fail, <0 err)
++ * @iv:          in: 12B GCM nonce in iv[0..11], or 16B RFC3610 CCM / CTR / CBC IV
++ * @user_cookie: in: opaque caller cookie preserved untouched across completion
++ * @reserved:    must be 0
++ */
++struct zx_sec_op {
++	__u32 sess_id;
++	__u8  dir;
++	__u8  tag_len;
++	__u16 aad_len;
++	__u32 data_off;
++	__u32 dst_off;
++	__u32 aad_off;
++	__u32 payload_len;
++	__u32 flags;
++	__s32 status;
++	__u8  iv[16];
++	__u64 user_cookie;
++	__u64 reserved;
++};
++
++/**
++ * struct zx_sec_batch - Batched submission ioctl argument
++ * @ops_ptr:        in: user pointer to struct zx_sec_op[count]
++ * @count:          in: number of operations (1 .. ZX_SEC_MAX_BATCH)
++ * @done:           out: number of operations processed
++ * @poll_completed: out: 1 if completed purely in adaptive spin-poll (0 IRQs),
++ *                       0 if GIC_SPI 175 interrupt wakeup was used
++ * @reserved:       must be 0
++ */
++struct zx_sec_batch {
++	__u64 ops_ptr;
++	__u32 count;
++	__u32 done;
++	__u32 poll_completed;
++	__u32 reserved;
++};
++
++#define ZX_SEC_IOC_GET_INFO	_IOR(ZX_SEC_IOC_MAGIC, 0x01, struct zx_sec_info)
++#define ZX_SEC_IOC_INIT_ARENA	_IOWR(ZX_SEC_IOC_MAGIC, 0x02, struct zx_sec_arena_req)
++#define ZX_SEC_IOC_ALLOC_SESS	_IOWR(ZX_SEC_IOC_MAGIC, 0x03, struct zx_sec_sess_req)
++#define ZX_SEC_IOC_FREE_SESS	_IOW(ZX_SEC_IOC_MAGIC, 0x04, __u32)
++#define ZX_SEC_IOC_SUBMIT_BATCH	_IOWR(ZX_SEC_IOC_MAGIC, 0x05, struct zx_sec_batch)
++
++#endif /* _UAPI_LINUX_ZX279133_SEC_H */
+diff --git a/crates/zxsec/c/zx_sec_shim.c b/crates/zxsec/c/zx_sec_shim.c
+new file mode 100644
+index 0000000..43a4bfa
+--- /dev/null
++++ b/crates/zxsec/c/zx_sec_shim.c
+@@ -0,0 +1,287 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/*
++ * Minimal process-global bridge from Concord's TLS record AEAD to the
++ * ZX279133/ZX279132 BTTL SEC userspace zero-copy device.
++ *
++ * The device API already owns a write-combining arena and performs one
++ * synchronous ioctl per operation. A single mutex and rotating arena slot keep
++ * the integration small and avoid kernel/user bounce buffers. Node traffic is
++ * far below the SEC throughput limit, so serialization is not the bottleneck.
++ */
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "zx279133_sec.h"
++
++#define ZXSEC_ARENA_REQUEST (2U * 1024U * 1024U)
++#define ZXSEC_TAG_LEN 16U
++#define ZXSEC_AAD_OFFSET 0U
++#define ZXSEC_DATA_OFFSET 64U
++
++struct zxsec_state {
++	int fd;
++	uint8_t *arena;
++	struct zx_sec_info info;
++	uint32_t next_slot;
++	bool ready;
++	int rc;
++	pthread_mutex_t lock;
++};
++
++static struct zxsec_state g_zxsec;
++static pthread_once_t g_once = PTHREAD_ONCE_INIT;
++
++static void zxsec_init_once(void)
++{
++	struct zx_sec_arena_req areq;
++	const char *disable;
++	void *map;
++	int rc;
++
++	memset(&g_zxsec, 0, sizeof(g_zxsec));
++	g_zxsec.fd = -1;
++	g_zxsec.rc = -ENODEV;
++	pthread_mutex_init(&g_zxsec.lock, NULL);
++
++	disable = getenv("CONCORD_ZXSEC");
++	if (disable != NULL && strcmp(disable, "0") == 0) {
++		g_zxsec.rc = -EOPNOTSUPP;
++		return;
++	}
++
++	g_zxsec.fd = open(ZX_SEC_DEV_PATH, O_RDWR | O_CLOEXEC);
++	if (g_zxsec.fd < 0) {
++		g_zxsec.rc = -errno;
++		return;
++	}
++
++	memset(&areq, 0, sizeof(areq));
++	areq.size = ZXSEC_ARENA_REQUEST;
++	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_INIT_ARENA, &areq) < 0) {
++		g_zxsec.rc = -errno;
++		goto fail;
++	}
++	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_GET_INFO, &g_zxsec.info) < 0) {
++		g_zxsec.rc = -errno;
++		goto fail;
++	}
++	if (g_zxsec.info.abi_version != ZX_SEC_ABI_VERSION ||
++	    g_zxsec.info.slot_size < ZXSEC_DATA_OFFSET + 128U ||
++	    g_zxsec.info.arena_size < g_zxsec.info.slot_size ||
++	    !(g_zxsec.info.alg_mask & ZX_SEC_ALG_BIT(ZX_SEC_ALG_AES_128_GCM)) ||
++	    !(g_zxsec.info.alg_mask & ZX_SEC_ALG_BIT(ZX_SEC_ALG_AES_256_GCM))) {
++		g_zxsec.rc = -EPROTO;
++		goto fail;
++	}
++
++	map = mmap(NULL, g_zxsec.info.arena_size, PROT_READ | PROT_WRITE,
++		   MAP_SHARED, g_zxsec.fd, 0);
++	if (map == MAP_FAILED) {
++		g_zxsec.rc = -errno;
++		goto fail;
++	}
++	g_zxsec.arena = (uint8_t *)map;
++	g_zxsec.ready = true;
++	g_zxsec.rc = 0;
++	return;
++
++fail:
++	if (g_zxsec.fd >= 0) {
++		close(g_zxsec.fd);
++		g_zxsec.fd = -1;
++	}
++}
++
++int zxsec_global_init(void)
++{
++	pthread_once(&g_once, zxsec_init_once);
++	return g_zxsec.rc;
++}
++
++static int zxsec_locked(void)
++{
++	int rc = zxsec_global_init();
++
++	if (rc != 0)
++		return rc;
++	pthread_mutex_lock(&g_zxsec.lock);
++	if (!g_zxsec.ready) {
++		pthread_mutex_unlock(&g_zxsec.lock);
++		return -ENODEV;
++	}
++	return 0;
++}
++
++static int zxsec_submit(struct zx_sec_op *op)
++{
++	struct zx_sec_batch batch;
++
++	memset(&batch, 0, sizeof(batch));
++	batch.ops_ptr = (uint64_t)(uintptr_t)op;
++	batch.count = 1;
++	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_SUBMIT_BATCH, &batch) < 0)
++		return -errno;
++	if (batch.done != 1)
++		return -EIO;
++	return op->status;
++}
++
++int zxsec_sess_alloc(uint32_t alg, const uint8_t *key, uint32_t key_len,
++		     uint32_t *out_sess)
++{
++	struct zx_sec_sess_req req;
++	int rc;
++
++	if (out_sess == NULL || key == NULL)
++		return -EINVAL;
++	if (alg != ZX_SEC_ALG_AES_128_GCM && alg != ZX_SEC_ALG_AES_256_GCM)
++		return -EINVAL;
++	if ((alg == ZX_SEC_ALG_AES_128_GCM && key_len != 16) ||
++	    (alg == ZX_SEC_ALG_AES_256_GCM && key_len != 32))
++		return -EINVAL;
++
++	rc = zxsec_locked();
++	if (rc != 0)
++		return rc;
++
++	memset(&req, 0, sizeof(req));
++	req.alg = alg;
++	req.key_len = key_len;
++	memcpy(req.key, key, key_len);
++	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_ALLOC_SESS, &req) < 0) {
++		rc = -errno;
++		pthread_mutex_unlock(&g_zxsec.lock);
++		return rc;
++	}
++	*out_sess = req.sess_id;
++	pthread_mutex_unlock(&g_zxsec.lock);
++	memset(req.key, 0, sizeof(req.key));
++	return 0;
++}
++
++int zxsec_sess_free(uint32_t sess)
++{
++	int rc = zxsec_locked();
++
++	if (rc != 0)
++		return rc;
++	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_FREE_SESS, &sess) < 0)
++		rc = -errno;
++	pthread_mutex_unlock(&g_zxsec.lock);
++	return rc;
++}
++
++static int zxsec_prepare(uint32_t sess, uint8_t dir, const uint8_t *nonce,
++			 const uint8_t *aad, size_t aad_len, size_t payload_len,
++			 uint32_t *base, struct zx_sec_op *op)
++{
++	uint32_t slots;
++	uint32_t off;
++
++	if (nonce == NULL || op == NULL || base == NULL)
++		return -EINVAL;
++	if (aad_len > 128U || payload_len > ZX_SEC_MAX_DATA_LEN - ZXSEC_TAG_LEN)
++		return -EMSGSIZE;
++	if (aad_len > 0 && aad == NULL)
++		return -EINVAL;
++
++	slots = g_zxsec.info.arena_size / g_zxsec.info.slot_size;
++	if (slots == 0)
++		return -ENODEV;
++	off = g_zxsec.next_slot++ % slots;
++	*base = off * g_zxsec.info.slot_size;
++	if ((size_t)*base + ZXSEC_DATA_OFFSET + payload_len + ZXSEC_TAG_LEN >
++	    g_zxsec.info.arena_size)
++		return -EINVAL;
++
++	memset(op, 0, sizeof(*op));
++	op->sess_id = sess;
++	op->dir = (uint8_t)dir;
++	op->tag_len = ZXSEC_TAG_LEN;
++	op->aad_len = (uint16_t)aad_len;
++	op->data_off = *base + ZXSEC_DATA_OFFSET;
++	op->aad_off = *base + ZXSEC_AAD_OFFSET;
++	op->payload_len = (uint32_t)payload_len;
++	memcpy(op->iv, nonce, 12);
++	if (aad_len > 0)
++		memcpy(g_zxsec.arena + *base + ZXSEC_AAD_OFFSET, aad, aad_len);
++	return 0;
++}
++
++int zxsec_aead_seal(uint32_t sess, const uint8_t *nonce,
++		    const uint8_t *aad, size_t aad_len,
++		    uint8_t *buf, size_t len, uint8_t *tag)
++{
++	struct zx_sec_op op;
++	uint32_t base = 0;
++	bool prepared = false;
++	int rc;
++
++	if (buf == NULL || tag == NULL)
++		return -EINVAL;
++	rc = zxsec_locked();
++	if (rc != 0)
++		return rc;
++
++	rc = zxsec_prepare(sess, ZX_SEC_DIR_ENCRYPT, nonce, aad, aad_len, len,
++			   &base, &op);
++	if (rc != 0)
++		goto out;
++	prepared = true;
++	memcpy(g_zxsec.arena + base + ZXSEC_DATA_OFFSET, buf, len);
++
++	rc = zxsec_submit(&op);
++	if (rc != 0)
++		goto out;
++	memcpy(buf, g_zxsec.arena + base + ZXSEC_DATA_OFFSET, len);
++	memcpy(tag, g_zxsec.arena + base + ZXSEC_DATA_OFFSET + len, ZXSEC_TAG_LEN);
++
++out:
++	if (prepared)
++		memset(g_zxsec.arena + base, 0, ZXSEC_DATA_OFFSET + len + ZXSEC_TAG_LEN);
++	pthread_mutex_unlock(&g_zxsec.lock);
++	return rc;
++}
++
++int zxsec_aead_open(uint32_t sess, const uint8_t *nonce,
++		    const uint8_t *aad, size_t aad_len,
++		    uint8_t *buf, size_t len, const uint8_t *tag)
++{
++	struct zx_sec_op op;
++	uint32_t base = 0;
++	bool prepared = false;
++	int rc;
++
++	if (buf == NULL || tag == NULL)
++		return -EINVAL;
++	rc = zxsec_locked();
++	if (rc != 0)
++		return rc;
++
++	rc = zxsec_prepare(sess, ZX_SEC_DIR_DECRYPT, nonce, aad, aad_len, len,
++			   &base, &op);
++	if (rc != 0)
++		goto out;
++	prepared = true;
++	memcpy(g_zxsec.arena + base + ZXSEC_DATA_OFFSET, buf, len);
++	memcpy(g_zxsec.arena + base + ZXSEC_DATA_OFFSET + len, tag, ZXSEC_TAG_LEN);
++
++	rc = zxsec_submit(&op);
++	if (rc != 0)
++		goto out;
++	memcpy(buf, g_zxsec.arena + base + ZXSEC_DATA_OFFSET, len);
++
++out:
++	if (prepared)
++		memset(g_zxsec.arena + base, 0, ZXSEC_DATA_OFFSET + len + ZXSEC_TAG_LEN);
++	pthread_mutex_unlock(&g_zxsec.lock);
++	return rc;
++}
+diff --git a/crates/zxsec/src/lib.rs b/crates/zxsec/src/lib.rs
+new file mode 100644
+index 0000000..7e6786c
+--- /dev/null
++++ b/crates/zxsec/src/lib.rs
+@@ -0,0 +1,202 @@
++//! Safe wrapper around the small `/dev/zx279133-sec` C bridge.
++//!
++//! The C side owns the device, the WC mmap arena and the serialization mutex.
++//! This crate exposes only algorithm IDs and session handles so the TLS record
++//! layer can use the SEC AEAD without spreading FFI or raw pointers through
++//! the rest of Concord.
++
++use core::fmt;
++
++#[cfg(target_os = "linux")]
++unsafe extern "C" {
++    fn zxsec_global_init() -> i32;
++    fn zxsec_sess_alloc(alg: u32, key: *const u8, key_len: u32, out: *mut u32) -> i32;
++    fn zxsec_sess_free(sess: u32) -> i32;
++    fn zxsec_aead_seal(
++        sess: u32,
++        nonce: *const u8,
++        aad: *const u8,
++        aad_len: usize,
++        buf: *mut u8,
++        len: usize,
++        tag: *mut u8,
++    ) -> i32;
++    fn zxsec_aead_open(
++        sess: u32,
++        nonce: *const u8,
++        aad: *const u8,
++        aad_len: usize,
++        buf: *mut u8,
++        len: usize,
++        tag: *const u8,
++    ) -> i32;
++}
++
++const ZX_SEC_ALG_AES_128_GCM: u32 = 1;
++const ZX_SEC_ALG_AES_256_GCM: u32 = 2;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Algorithm {
++    Aes128Gcm,
++    Aes256Gcm,
++}
++
++impl Algorithm {
++    fn raw(self) -> u32 {
++        match self {
++            Self::Aes128Gcm => ZX_SEC_ALG_AES_128_GCM,
++            Self::Aes256Gcm => ZX_SEC_ALG_AES_256_GCM,
++        }
++    }
++
++    fn key_len(self) -> usize {
++        match self {
++            Self::Aes128Gcm => 16,
++            Self::Aes256Gcm => 32,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Error {
++    Unavailable,
++    InvalidInput,
++    TooLarge,
++    AuthenticationFailed,
++    Hardware(i32),
++}
++
++impl fmt::Display for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Unavailable => f.write_str("ZX279133 SEC is unavailable"),
++            Self::InvalidInput => f.write_str("invalid SEC AEAD input"),
++            Self::TooLarge => f.write_str("SEC AEAD input exceeds device limit"),
++            Self::AuthenticationFailed => f.write_str("SEC AEAD authentication failed"),
++            Self::Hardware(code) => write!(f, "SEC AEAD failed with errno {code}"),
++        }
++    }
++}
++
++impl std::error::Error for Error {}
++
++fn decode(rc: i32) -> Result<(), Error> {
++    match rc {
++        0 => Ok(()),
++        -22 => Err(Error::InvalidInput),
++        -74 => Err(Error::AuthenticationFailed),
++        -90 => Err(Error::TooLarge),
++        other => Err(Error::Hardware(other)),
++    }
++}
++
++/// True when the device is present, ABI-compatible and enabled.
++pub fn available() -> bool {
++    #[cfg(target_os = "linux")]
++    {
++        // SAFETY: the C side is idempotent and has no Rust-visible pointers.
++        unsafe { zxsec_global_init() == 0 }
++    }
++    #[cfg(not(target_os = "linux"))]
++    {
++        false
++    }
++}
++
++/// One hardware-resident AES-GCM context.
++pub struct Session {
++    id: u32,
++}
++
++impl Session {
++    pub fn new(algorithm: Algorithm, key: &[u8]) -> Result<Self, Error> {
++        if key.len() != algorithm.key_len() {
++            return Err(Error::InvalidInput);
++        }
++        #[cfg(target_os = "linux")]
++        {
++            let mut id = u32::MAX;
++            // SAFETY: `key` points to a slice with the exact expected length;
++            // `id` is a valid out parameter.
++            let rc = unsafe {
++                zxsec_sess_alloc(algorithm.raw(), key.as_ptr(), key.len() as u32, &mut id)
++            };
++            decode(rc)?;
++            Ok(Self { id })
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = (algorithm, key);
++            Err(Error::Unavailable)
++        }
++    }
++
++    pub fn seal(
++        &mut self,
++        nonce: &[u8; 12],
++        aad: &[u8],
++        buf: &mut [u8],
++        tag: &mut [u8; 16],
++    ) -> Result<(), Error> {
++        #[cfg(target_os = "linux")]
++        {
++            // The C bridge copies into its own WC arena and validates all lengths.
++            let rc = unsafe {
++                zxsec_aead_seal(
++                    self.id,
++                    nonce.as_ptr(),
++                    aad.as_ptr(),
++                    aad.len(),
++                    buf.as_mut_ptr(),
++                    buf.len(),
++                    tag.as_mut_ptr(),
++                )
++            };
++            decode(rc)
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = (nonce, aad, buf, tag);
++            Err(Error::Unavailable)
++        }
++    }
++
++    pub fn open(
++        &mut self,
++        nonce: &[u8; 12],
++        aad: &[u8],
++        buf: &mut [u8],
++        tag: &[u8; 16],
++    ) -> Result<(), Error> {
++        #[cfg(target_os = "linux")]
++        {
++            let rc = unsafe {
++                zxsec_aead_open(
++                    self.id,
++                    nonce.as_ptr(),
++                    aad.as_ptr(),
++                    aad.len(),
++                    buf.as_mut_ptr(),
++                    buf.len(),
++                    tag.as_ptr(),
++                )
++            };
++            decode(rc)
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let _ = (nonce, aad, buf, tag);
++            Err(Error::Unavailable)
++        }
++    }
++}
++
++impl Drop for Session {
++    fn drop(&mut self) {
++        #[cfg(target_os = "linux")]
++        {
++            // SAFETY: `id` came from `zxsec_sess_alloc` and Drop runs once.
++            let _ = unsafe { zxsec_sess_free(self.id) };
++        }
++    }
++}

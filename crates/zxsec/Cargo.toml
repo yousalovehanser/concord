@@ -1,0 +1,16 @@
+[package]
+name = "concord-zxsec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ZX279133 SEC hardware AES-GCM backend for Concord"
+repository.workspace = true
+links = "zx279133_sec"
+
+[build-dependencies]
+cc = { workspace = true }
+
+# This crate owns a small FFI boundary; do not inherit workspace lint policy.
+[lints]

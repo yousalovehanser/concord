@@ -5,6 +5,7 @@
 use std::io;
 
 use aws_lc_rs::aead;
+use concord_zxsec::Session as ZxSecSession;
 use rustls::crypto::cipher::{
     InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter, Nonce,
     OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, make_tls12_aad,
@@ -56,6 +57,32 @@ fn nonce(iv: &Iv, seq: u64) -> aead::Nonce {
     aead::Nonce::assume_unique_for_key(Nonce::new(iv, seq).0)
 }
 
+fn zxsec_session(algorithm: &'static aead::Algorithm, key_bytes: &[u8]) -> Option<ZxSecSession> {
+    // 一次性诊断：明确区分「SEC 没启用」「设备/ABI 失败」「协商到的套件不是 AES-GCM」。
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static REPORT: AtomicU8 = AtomicU8::new(0);
+    let first = REPORT.swap(1, Ordering::Relaxed) == 0;
+
+    let algorithm = if std::ptr::eq(algorithm, &aead::AES_128_GCM) {
+        concord_zxsec::Algorithm::Aes128Gcm
+    } else if std::ptr::eq(algorithm, &aead::AES_256_GCM) {
+        concord_zxsec::Algorithm::Aes256Gcm
+    } else {
+        if first {
+            eprintln!("[zxsec] negotiated suite is not AES-GCM: SEC path unused");
+        }
+        return None;
+    };
+    let result = ZxSecSession::new(algorithm, key_bytes);
+    if first {
+        match &result {
+            Ok(_) => eprintln!("[zxsec] hardware AES-GCM session ready ({algorithm:?})"),
+            Err(error) => eprintln!("[zxsec] hardware session unavailable: {error}"),
+        }
+    }
+    result.ok()
+}
+
 fn record_len(len: usize) -> Result<[u8; 2], rustls::Error> {
     u16::try_from(len)
         .map(u16::to_be_bytes)
@@ -65,6 +92,7 @@ fn record_len(len: usize) -> Result<[u8; 2], rustls::Error> {
 /// RFC 8446 5.2.
 struct Tls13Cipher {
     key: aead::LessSafeKey,
+    sec: Option<ZxSecSession>,
     iv: Iv,
 }
 
@@ -77,6 +105,7 @@ pub(crate) fn tls13_sealer(
 ) -> io::Result<Box<dyn MessageEncrypter>> {
     Ok(Box::new(Tls13Cipher {
         key: key(algorithm, key_bytes)?,
+        sec: zxsec_session(algorithm, key_bytes),
         iv,
     }))
 }
@@ -86,8 +115,10 @@ impl Tls13Cipher {
         let prk = prk_from_secret(suite.hash(), secret);
         let key_bytes = expand_label(&prk, "key", &[], suite.key_len());
         let iv = expand_label(&prk, "iv", &[], NONCE_LEN);
+        let algorithm = suite.algorithm();
         Ok(Tls13Cipher {
-            key: key(suite.algorithm(), &key_bytes)?,
+            key: key(algorithm, &key_bytes)?,
+            sec: zxsec_session(algorithm, &key_bytes),
             iv: Iv::copy(&iv),
         })
     }
@@ -104,12 +135,28 @@ impl MessageEncrypter for Tls13Cipher {
         payload.extend_from_chunks(&msg.payload);
         payload.extend_from_slice(&[u8::from(msg.typ)]);
         let [hi, lo] = record_len(total)?;
-        let aad = aead::Aad::from([u8::from(ContentType::ApplicationData), 3, 3, hi, lo]);
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce(&self.iv, seq), aad, payload.as_mut())
+        let aad = [u8::from(ContentType::ApplicationData), 3, 3, hi, lo];
+        let nonce = nonce(&self.iv, seq);
+        let nonce_bytes: [u8; NONCE_LEN] = nonce
+            .as_ref()
+            .try_into()
             .map_err(|_| rustls::Error::EncryptError)?;
-        payload.extend_from_slice(tag.as_ref());
+        let tag = match self.sec.as_mut() {
+            Some(sec) => {
+                let mut tag = [0u8; TAG_LEN];
+                sec.seal(&nonce_bytes, &aad, payload.as_mut(), &mut tag)
+                    .map_err(|_| rustls::Error::EncryptError)?;
+                tag
+            }
+            None => self
+                .key
+                .seal_in_place_separate_tag(nonce, aead::Aad::from(aad), payload.as_mut())
+                .map_err(|_| rustls::Error::EncryptError)?
+                .as_ref()
+                .try_into()
+                .map_err(|_| rustls::Error::EncryptError)?,
+        };
+        payload.extend_from_slice(&tag);
         Ok(OutboundOpaqueMessage::new(
             ContentType::ApplicationData,
             ProtocolVersion::TLSv1_2,
@@ -130,13 +177,36 @@ impl MessageDecrypter for Tls13Cipher {
     ) -> Result<InboundPlainMessage<'a>, rustls::Error> {
         let [hi, lo] = record_len(msg.payload.len()).map_err(|_| rustls::Error::DecryptError)?;
         let [major, minor] = u16::from(msg.version).to_be_bytes();
-        let aad = aead::Aad::from([u8::from(msg.typ), major, minor, hi, lo]);
-        let plain = self
-            .key
-            .open_in_place(nonce(&self.iv, seq), aad, &mut msg.payload)
-            .map_err(|_| rustls::Error::DecryptError)?
-            .len();
-        msg.payload.truncate(plain);
+        let aad = [u8::from(msg.typ), major, minor, hi, lo];
+        let nonce = nonce(&self.iv, seq);
+        let nonce_bytes: [u8; NONCE_LEN] = nonce
+            .as_ref()
+            .try_into()
+            .map_err(|_| rustls::Error::DecryptError)?;
+        match self.sec.as_mut() {
+            Some(sec) => {
+                if msg.payload.len() < TAG_LEN {
+                    return Err(rustls::Error::DecryptError);
+                }
+                let split = msg.payload.len() - TAG_LEN;
+                {
+                    let (ciphertext, tag) = msg.payload.split_at_mut(split);
+                    let mut tag_bytes = [0u8; TAG_LEN];
+                    tag_bytes.copy_from_slice(tag);
+                    sec.open(&nonce_bytes, &aad, ciphertext, &tag_bytes)
+                        .map_err(|_| rustls::Error::DecryptError)?;
+                }
+                msg.payload.truncate(split);
+            }
+            None => {
+                let plain = self
+                    .key
+                    .open_in_place(nonce, aead::Aad::from(aad), &mut msg.payload)
+                    .map_err(|_| rustls::Error::DecryptError)?
+                    .len();
+                msg.payload.truncate(plain);
+            }
+        }
         msg.into_tls13_unpadded_message()
     }
 }

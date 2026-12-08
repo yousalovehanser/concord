@@ -1519,6 +1519,7 @@ dependencies = [
  "concord-common",
  "concord-platform",
  "concord-test-support",
+ "concord-zxsec",
  "flate2",
  "h2",
  "hex",
@@ -1635,6 +1636,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "concord-zxsec"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

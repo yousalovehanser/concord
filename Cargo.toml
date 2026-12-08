@@ -8,6 +8,7 @@ members = [
     "crates/tsnet",
     "crates/net",
     "crates/tls",
+    "crates/zxsec",
     "crates/transport",
     "crates/quic",
     "crates/mesh",
@@ -51,6 +52,7 @@ concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
 concord-tls = { path = "crates/tls" }
+concord-zxsec = { path = "crates/zxsec" }
 concord-transport = { path = "crates/transport" }
 concord-quic = { path = "crates/quic" }
 concord-proxy = { path = "crates/proxy" }
@@ -83,6 +85,7 @@ arc-swap = "1.9.3"
 dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
+cc = "1"
 rustix = "1"
 libloading = "0.9"
 tikv-jemallocator = { version = "0.7.0", default-features = false }

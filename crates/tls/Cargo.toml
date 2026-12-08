@@ -18,6 +18,7 @@ fuzzing = []
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-platform = { workspace = true }
+concord-zxsec = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }

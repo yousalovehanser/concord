@@ -1,0 +1,80 @@
+name: build-concord-arm64-musl-zxsec
+
+# 产出 OpenWrt / ZWRT (aarch64, musl) 可直接运行的静态 concord。
+# 上游 concord-net/concord 没有任何 release 资产，必须自编。
+#
+# 为什么在 arm64 runner 里用 Alpine 容器编译：
+#   concord 同时依赖 aws-lc-rs(CMake) 与 BoringSSL(CMake+Perl+Clang)，
+#   纯 Rust 编不出来；走「原生 aarch64 + 原生 musl」可以完全避开交叉编译。
+#
+# 触发：Actions 页面手动 Run workflow，或 push tag。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "concord 的分支 / 标签 / commit"
+        required: false
+        default: main
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # ubuntu-24.04-arm = 原生 arm64（公开仓库免费）
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout concord
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}   # 自己的 fork，方便以后加 ZTE 定制
+          ref: ${{ github.event.inputs.ref || github.ref_name }}
+          path: src
+
+      - name: Build in Alpine (native aarch64 + musl)
+        # 编译脚本放在仓库里执行，不内联进 YAML：内联 sh -c 单引号里只要注释
+        # 出现反引号/单引号就会提前闭合引号，后半段命令进不了容器。
+        run: |
+          docker run --rm -v "$PWD/src:/src" -w /src \
+            -e CARGO_TERM_COLOR=always \
+            alpine:3.22 sh /src/.github/ci/build-in-alpine.sh
+
+      - name: Inspect artifact
+        run: |
+          B=src/target/release/concord
+          file "$B" || true
+          ls -lh "$B"
+          echo "--- NEEDED ---"
+          readelf -d "$B" | grep NEEDED || true
+          if readelf -d "$B" | grep -q 'libstdc++\|libgcc_s'; then
+            echo "::notice::libstdc++/libgcc_s 仍是动态依赖，随包的 .so 必须一起部署（用 LD_LIBRARY_PATH）"
+          else
+            echo "::notice::静态化成功：产物只依赖 musl libc，可单文件运行"
+          fi
+          echo "--- sha256 ---"
+          sha256sum "$B"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concord-arm64-musl-zxsec
+          path: |
+            src/target/release/concord
+            src/target/release/libstdc++.so.6
+            src/target/release/libgcc_s.so.1
+          if-no-files-found: error
+
+# ---------------------------------------------------------------------------
+# 备选：当 ubuntu-24.04-arm 不可用（例如私有仓库没有 arm 额度），
+# 用 ubuntu-latest + qemu 用户态模拟，结果等价，速度约 1/5：
+#
+#   - name: Build under qemu
+#     run: |
+#       docker run --privileged --rm tonistiigi/binfmt --install arm64
+#       docker run --rm --platform linux/arm64 -v "$PWD/src:/src" -w /src \
+#         alpine:3.22 sh -c '...同上...'
+# ---------------------------------------------------------------------------
