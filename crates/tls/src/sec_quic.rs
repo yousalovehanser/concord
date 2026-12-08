@@ -73,15 +73,6 @@ impl SecPacketKey {
     fn nonce(&self, packet_number: u64) -> [u8; 12] {
         Nonce::new(&self.iv, packet_number).0
     }
-
-    /// `Some` while the hardware context is usable; `None` after the device refused a packet,
-    /// which also disables it for the rest of this key's life.
-    fn hardware(&self) -> Option<std::sync::MutexGuard<'_, Option<ZxSession>>> {
-        match self.sec.lock() {
-            Ok(guard) if guard.is_some() => Some(guard),
-            _ => None,
-        }
-    }
 }
 
 impl PacketKey for SecPacketKey {
@@ -92,18 +83,28 @@ impl PacketKey for SecPacketKey {
         payload: &mut [u8],
     ) -> Result<Tag, rustls::Error> {
         let nonce = self.nonce(packet_number);
-        if let Some(mut guard) = self.hardware() {
-            let mut failure = None;
+        if let Ok(mut guard) = self.sec.lock() {
             if let Some(sec) = guard.as_mut() {
                 let mut tag = [0u8; TAG_LEN];
                 match sec.seal(&nonce, header, payload, &mut tag) {
                     Ok(()) => return Ok(Tag::from(tag.as_slice())),
-                    Err(error) => failure = Some(error),
-                }
-            }
-            if let Some(error) = failure {
-                if !reusable(&error) {
-                    *guard = None;
+                    Err(error) => {
+                        // Encryption has no packet-level excuse: the device was handed the
+                        // exact bytes the software AEAD takes, so a refusal means the
+                        // accelerator (or the shim feeding it) is wrong for this key.
+                        let faulted = faulted(&error);
+                        if faulted {
+                            *guard = None;
+                        }
+                        note_once(&format!(
+                            "[zxsec] SEC refused to encrypt a QUIC packet, {}: {error}",
+                            if faulted {
+                                "hardware disabled for this key"
+                            } else {
+                                "this packet only"
+                            }
+                        ));
+                    }
                 }
             }
         }
@@ -129,37 +130,49 @@ impl PacketKey for SecPacketKey {
             .len()
             .checked_sub(TAG_LEN)
             .ok_or(rustls::Error::DecryptError)?;
-        let mut decrypted = false;
-        if let Some(mut guard) = self.hardware() {
-            let mut failure = None;
+        let mut hardware_error = None;
+        if let Ok(mut guard) = self.sec.lock() {
             if let Some(sec) = guard.as_mut() {
                 let (ciphertext, tag) = payload.split_at_mut(split);
                 let mut tag_bytes = [0u8; TAG_LEN];
                 tag_bytes.copy_from_slice(tag);
                 match sec.open(&nonce, header, ciphertext, &tag_bytes) {
-                    Ok(()) => decrypted = true,
-                    Err(error) => failure = Some(error),
+                    Ok(()) => return Ok(payload.get(..split).unwrap_or_default()),
+                    Err(error) => hardware_error = Some(error),
                 }
             }
-            if let Some(error) = failure {
-                if !reusable(&error) {
+        }
+        // The software AEAD is the reference: it decides whether the packet or the device was
+        // at fault. A packet that fails both is ordinary on-wire corruption (a stray datagram,
+        // a truncated retransmission) and is dropped exactly as it would be without SEC, so it
+        // must not be reported as a hardware problem -- that is what made a single bad packet
+        // look like a permanently broken accelerator.
+        let plain = self.key.open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(header),
+            payload,
+        );
+        match (hardware_error, plain) {
+            (Some(error), Ok(plain)) => {
+                if let Ok(mut guard) = self.sec.lock() {
                     *guard = None;
                 }
+                note_once(&format!(
+                    "[zxsec] SEC rejected a valid QUIC packet, hardware disabled for this key: {error}"
+                ));
+                Ok(payload.get(..plain.len()).unwrap_or_default())
             }
+            (Some(error), Err(_)) => {
+                if faulted(&error) {
+                    if let Ok(mut guard) = self.sec.lock() {
+                        *guard = None;
+                    }
+                }
+                Err(rustls::Error::DecryptError)
+            }
+            (None, Ok(plain)) => Ok(payload.get(..plain.len()).unwrap_or_default()),
+            (None, Err(_)) => Err(rustls::Error::DecryptError),
         }
-        if decrypted {
-            return Ok(payload.get(..split).unwrap_or_default());
-        }
-        let plain = self
-            .key
-            .open_in_place(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(header),
-                payload,
-            )
-            .map_err(|_| rustls::Error::DecryptError)?
-            .len();
-        Ok(payload.get(..plain).unwrap_or_default())
     }
 
     fn tag_len(&self) -> usize {
@@ -189,18 +202,17 @@ fn zx_session(algorithm: ZxAlgorithm, key_bytes: &[u8]) -> Option<ZxSession> {
     }
 }
 
-/// Device-level failures retire the hardware context; a packet the device rejects on input
-/// (AAD past its 128-byte limit, payload past 64 KiB) is a per-packet fallback. QUIC's
-/// long-header packets carry a variable-length header, so retiring on those would give up the
-/// accelerator for the whole connection on the first handshake packet.
-fn reusable(error: &concord_zxsec::Error) -> bool {
+/// True when a failure means the hardware context itself is unusable, so every further packet
+/// would pay for a doomed device round trip. Input-shape refusals (AAD past the device's
+/// 128-byte limit, payload past 64 KiB) only cost the packet they were raised for, and an
+/// authentication failure says nothing on its own: the packet may genuinely be corrupt.
+fn faulted(error: &concord_zxsec::Error) -> bool {
     use concord_zxsec::Error;
-    note_once(&format!(
-        "[zxsec] QUIC packet fell back to software AES-GCM: {error}"
-    ));
-    !matches!(error, Error::Unavailable | Error::Hardware(_))
+    matches!(error, Error::Unavailable | Error::Hardware(_))
 }
 
+/// Logs once per process. The fallback path runs per packet, so an unfiltered message would
+/// flood the log of a busy connection.
 fn note_once(message: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SAID: AtomicBool = AtomicBool::new(false);
