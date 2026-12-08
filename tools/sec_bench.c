@@ -116,8 +116,7 @@ static uint32_t off_rotate(uint32_t idx, uint32_t len)
 
 	(void)len;
 	base = (idx % g_slots) * g_slot_size;
-
-	return base + AAD_OFF_SZ;
+	return base;
 }
 
 /* Ops packed inside one slot, only advancing when the slot is exhausted. */
@@ -165,7 +164,8 @@ static void run_case(const struct run_cfg *cfg, uint32_t payload_len,
 	for (uint32_t i = 0; i < 64U; i++) {
 		uint32_t off = cfg->compact ? off_compact(i, payload_len)
 					    : off_rotate(i, payload_len);
-		memcpy(g_arena + off, src, payload_len < 4096U ? payload_len : 4096U);
+		memcpy(g_arena + off + AAD_OFF_SZ, src,
+		       payload_len < 4096U ? payload_len : 4096U);
 	}
 
 	t0 = now_ns();
@@ -182,13 +182,13 @@ static void run_case(const struct run_cfg *cfg, uint32_t payload_len,
 			ops[k].dir = ZX_SEC_DIR_ENCRYPT;
 			ops[k].tag_len = TAG_LEN;
 			ops[k].aad_len = AAD_LEN;
-			ops[k].data_off = off;
-			ops[k].aad_off = off - AAD_OFF_SZ;
+			ops[k].data_off = off + AAD_OFF_SZ;
+			ops[k].aad_off = off;
 			ops[k].payload_len = payload_len;
 			ops[k].iv[0] = (uint8_t)k;
 			ops[k].iv[1] = (uint8_t)(idx >> 8);
 			memcpy(g_arena + ops[k].aad_off, "quic-header!!", AAD_LEN);
-			memcpy(g_arena + off, src, payload_len);
+			memcpy(g_arena + ops[k].data_off, src, payload_len);
 		}
 
 		if (cfg->memcpy_only) {
