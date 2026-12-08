@@ -55,6 +55,8 @@ impl Routes {
                 stream::respond(request, values, &self.sessions)
             }
             (&Method::GET, ["logs"]) => self.logs(request).await,
+            (&Method::GET, ["zxsec"]) => self.zxsec(),
+            (&Method::POST, ["zxsec", "reset"]) => self.zxsec_reset(),
             (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest).await,
             (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
@@ -81,7 +83,8 @@ impl Routes {
             (
                 _,
                 []
-                | ["version" | "traffic" | "memory" | "logs" | "rules" | "group"]
+                | ["version" | "traffic" | "memory" | "logs" | "rules" | "group" | "zxsec"]
+                | ["zxsec", "reset"]
                 | ["group", _]
                 | ["group", _, "delay"]
                 | ["rules", "disable"]
@@ -100,6 +103,17 @@ impl Routes {
         let structured = query(request.uri(), "format").as_deref() == Some("structured");
         let values = stream::logs(&self.control, level, structured).await;
         stream::respond(request, values, &self.sessions)
+    }
+
+    /// Clash-compatible SEC telemetry consumed by Prism SB's SEC dashboard.
+    fn zxsec(&self) -> Response<Body> {
+        json(&zxsec_payload())
+    }
+
+    /// Reset process-local SEC counters without touching active sessions.
+    fn zxsec_reset(&self) -> Response<Body> {
+        concord_zxsec::reset_telemetry();
+        json(&json!({ "ok": true, "reset": true }))
     }
 
     /// `external-ui`: the bundle mihomo serves at `/ui`, read from the directory beside the
@@ -661,6 +675,164 @@ const GROUP_DELAY_CONCURRENCY: u32 = 10;
 
 /// Where `external-ui` points. mihomo reads the relative name off the directory it was started
 /// with, so the shell resolves it and hands the absolute path in; without that word the working
+fn zxsec_stats_text() -> String {
+    std::fs::read_to_string("/sys/kernel/debug/zx279133-ipsec/stats").unwrap_or_default()
+}
+
+fn zxsec_line<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim() == key {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn zxsec_leading_number(s: &str) -> Option<u64> {
+    let s = s.trim_start();
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        s[..end].parse().ok()
+    }
+}
+
+fn zxsec_kv_number(text: &str, key: &str, marker: &str) -> u64 {
+    zxsec_line(text, key)
+        .and_then(|line| line.split(marker).nth(1))
+        .and_then(zxsec_leading_number)
+        .unwrap_or(0)
+}
+
+fn zxsec_max_sessions(text: &str) -> u64 {
+    zxsec_line(text, "pd1_dev_sec")
+        .and_then(|line| line.split("active_sess=").nth(1))
+        .and_then(|rest| rest.split('/').nth(1))
+        .and_then(zxsec_leading_number)
+        .unwrap_or(0)
+}
+
+fn zxsec_dir(ops: u64, bytes: u64, ioctl_fallbacks: u64) -> Value {
+    json!({
+        "hw_ops": ops,
+        "hw_bytes": bytes,
+        "sw_ops": 0,
+        "sw_bytes": 0,
+        "sw_fallback_short": 0,
+        "sw_fallback_oversize": 0,
+        "sw_fallback_slot_busy": 0,
+        "sw_fallback_closed": 0,
+        "sw_fallback_ioctl_err": ioctl_fallbacks,
+    })
+}
+
+/// Build the JSON shape used by `common/zxsec/zxsec_api.go` in sing-box.
+/// Counters Concord does not track are reported as zero rather than omitted,
+/// so the dashboard can render both cores with one view.
+fn zxsec_payload() -> Value {
+    let stats = zxsec_stats_text();
+    let t = concord_zxsec::telemetry();
+    let disabled_by_env = std::env::var("CONCORD_ZXSEC").as_deref() == Ok("0");
+    let enabled = concord_zxsec::available() && !disabled_by_env;
+    let queue_mode = stats
+        .split("sec_q=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap_or("PD0-mux")
+        .to_string();
+    let arena_kib = zxsec_kv_number(&stats, "coal_pkts/ticks", "arena_kb=");
+    let slots = zxsec_line(&stats, "pd0_slots_free")
+        .and_then(zxsec_leading_number)
+        .unwrap_or(0);
+    let max_sessions = zxsec_max_sessions(&stats);
+
+    let dataplane = json!({
+        "aes_gcm": {
+            "tx": zxsec_dir(t.aes128_tx_ops + t.aes256_tx_ops,
+                            t.aes128_tx_bytes + t.aes256_tx_bytes, 0),
+            "rx": zxsec_dir(t.aes128_rx_ops + t.aes256_rx_ops,
+                            t.aes128_rx_bytes + t.aes256_rx_bytes,
+                            t.open_ioctl_fallbacks),
+        },
+        "aes_ccm": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "aes_ctr": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "aes_cbc": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "aes_ecb": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "sm4":     { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "hmac":    { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "batch": {
+            "submits": 0,
+            "total_ops": 0,
+            "coalesced_batches": 0,
+            "coalesced_ops": 0,
+            "max_batch_size": 0,
+        },
+    });
+
+    json!({
+        "enabled": enabled,
+        "disabled_by_env": disabled_by_env,
+        "ktls_available": stats.contains("kTLS SG ZC"),
+        "aes_priority_preferred": std::env::var("CONCORD_TLS13_CHACHA").as_deref() != Ok("1"),
+        "device": {
+            "path": "/dev/zx279133-sec",
+            "abi_version": 1,
+            "queue_mode": queue_mode,
+            "queue_id": 0,
+            "slots": slots,
+            "slot_kib": 64,
+            "arena_kib": arena_kib,
+            "max_sessions": max_sessions,
+            "min_hw_bytes": 64,
+            "algorithms": ["aes_gcm", "aes_ccm", "aes_ctr", "aes_cbc", "sm4", "hmac"],
+            "alg_mask": "0x1ffffe",
+        },
+        "sessions": {
+            "active_sessions": t.sessions_active,
+            "total_allocated": t.sessions_total_allocated,
+            "total_released": t.sessions_total_released,
+            "enospc_fallbacks": t.sessions_enospc_fallbacks,
+            "alloc_aes_gcm": t.sessions_alloc_aes_gcm,
+            "alloc_aes_ccm": 0,
+            "alloc_aes_ctr": 0,
+            "alloc_aes_cbc": 0,
+            "alloc_hmac": 0,
+        },
+        "tls": {
+            "upgrade_attempts": 0,
+            "upgrade_ok_gcm": 0,
+            "upgrade_ok_cbc": 0,
+            "skip_non_hw_suite": 0,
+            "skip_unsupported_type": 0,
+            "skip_key_extract": 0,
+            "skip_enospc": 0,
+            "skip_disabled": 0,
+            "key_update_reupgrades": 0,
+            "key_update_failures": 0,
+            "vision_direct_tx_releases": 0,
+            "vision_direct_rx_releases": 0,
+        },
+        "dataplane": dataplane,
+        "quic": {
+            "active_hw_aeads": 0,
+            "allocated_hw_aeads": 0,
+            "released_hw_aeads": 0,
+            "aes128_key_directions": 0,
+            "aes256_key_directions": 0,
+            "chacha_key_directions": 0,
+            "sec_aead_open_packets": 0,
+            "sec_aead_seal_packets": 0,
+            "sec_aead_open_bytes": 0,
+            "sec_aead_seal_bytes": 0,
+            "key_updates": 0,
+            "stream_borrow_readers": 0,
+        },
+    })
+}
+
 /// directory's `ui` answers, which is what a bare `external-ui: ui` means.
 fn ui_root() -> Option<PathBuf> {
     match std::env::var_os("CONCORD_UI_DIR") {

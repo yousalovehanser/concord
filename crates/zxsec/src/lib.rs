@@ -6,6 +6,7 @@
 //! the rest of Concord.
 
 use core::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -34,6 +35,109 @@ unsafe extern "C" {
 
 const ZX_SEC_ALG_AES_128_GCM: u32 = 1;
 const ZX_SEC_ALG_AES_256_GCM: u32 = 2;
+
+/// Cumulative counters exposed through the Clash-compatible `/zxsec` endpoint.
+///
+/// These are process-local counters for work Concord actually routed through SEC.
+/// Kernel-wide counters remain available in `/sys/kernel/debug/zx279133-ipsec/stats`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Telemetry {
+    pub sessions_active: u64,
+    pub sessions_total_allocated: u64,
+    pub sessions_total_released: u64,
+    pub sessions_enospc_fallbacks: u64,
+    pub sessions_alloc_aes_gcm: u64,
+    pub aes128_tx_ops: u64,
+    pub aes128_tx_bytes: u64,
+    pub aes128_rx_ops: u64,
+    pub aes128_rx_bytes: u64,
+    pub aes256_tx_ops: u64,
+    pub aes256_tx_bytes: u64,
+    pub aes256_rx_ops: u64,
+    pub aes256_rx_bytes: u64,
+    pub open_ioctl_fallbacks: u64,
+}
+
+static T: TelemetryAtomics = TelemetryAtomics::new();
+
+struct TelemetryAtomics {
+    sessions_active: AtomicU64,
+    sessions_total_allocated: AtomicU64,
+    sessions_total_released: AtomicU64,
+    sessions_enospc_fallbacks: AtomicU64,
+    sessions_alloc_aes_gcm: AtomicU64,
+    aes128_tx_ops: AtomicU64,
+    aes128_tx_bytes: AtomicU64,
+    aes128_rx_ops: AtomicU64,
+    aes128_rx_bytes: AtomicU64,
+    aes256_tx_ops: AtomicU64,
+    aes256_tx_bytes: AtomicU64,
+    aes256_rx_ops: AtomicU64,
+    aes256_rx_bytes: AtomicU64,
+    open_ioctl_fallbacks: AtomicU64,
+}
+
+impl TelemetryAtomics {
+    const fn new() -> Self {
+        Self {
+            sessions_active: AtomicU64::new(0),
+            sessions_total_allocated: AtomicU64::new(0),
+            sessions_total_released: AtomicU64::new(0),
+            sessions_enospc_fallbacks: AtomicU64::new(0),
+            sessions_alloc_aes_gcm: AtomicU64::new(0),
+            aes128_tx_ops: AtomicU64::new(0),
+            aes128_tx_bytes: AtomicU64::new(0),
+            aes128_rx_ops: AtomicU64::new(0),
+            aes128_rx_bytes: AtomicU64::new(0),
+            aes256_tx_ops: AtomicU64::new(0),
+            aes256_tx_bytes: AtomicU64::new(0),
+            aes256_rx_ops: AtomicU64::new(0),
+            aes256_rx_bytes: AtomicU64::new(0),
+            open_ioctl_fallbacks: AtomicU64::new(0),
+        }
+    }
+}
+
+fn snapshot() -> Telemetry {
+    Telemetry {
+        sessions_active: T.sessions_active.load(Ordering::Relaxed),
+        sessions_total_allocated: T.sessions_total_allocated.load(Ordering::Relaxed),
+        sessions_total_released: T.sessions_total_released.load(Ordering::Relaxed),
+        sessions_enospc_fallbacks: T.sessions_enospc_fallbacks.load(Ordering::Relaxed),
+        sessions_alloc_aes_gcm: T.sessions_alloc_aes_gcm.load(Ordering::Relaxed),
+        aes128_tx_ops: T.aes128_tx_ops.load(Ordering::Relaxed),
+        aes128_tx_bytes: T.aes128_tx_bytes.load(Ordering::Relaxed),
+        aes128_rx_ops: T.aes128_rx_ops.load(Ordering::Relaxed),
+        aes128_rx_bytes: T.aes128_rx_bytes.load(Ordering::Relaxed),
+        aes256_tx_ops: T.aes256_tx_ops.load(Ordering::Relaxed),
+        aes256_tx_bytes: T.aes256_tx_bytes.load(Ordering::Relaxed),
+        aes256_rx_ops: T.aes256_rx_ops.load(Ordering::Relaxed),
+        aes256_rx_bytes: T.aes256_rx_bytes.load(Ordering::Relaxed),
+        open_ioctl_fallbacks: T.open_ioctl_fallbacks.load(Ordering::Relaxed),
+    }
+}
+
+/// Return a point-in-time copy of the SEC counters.
+pub fn telemetry() -> Telemetry {
+    snapshot()
+}
+
+/// Reset cumulative counters. Active sessions are not touched.
+pub fn reset_telemetry() {
+    T.sessions_total_allocated.store(0, Ordering::Relaxed);
+    T.sessions_total_released.store(0, Ordering::Relaxed);
+    T.sessions_enospc_fallbacks.store(0, Ordering::Relaxed);
+    T.sessions_alloc_aes_gcm.store(0, Ordering::Relaxed);
+    T.aes128_tx_ops.store(0, Ordering::Relaxed);
+    T.aes128_tx_bytes.store(0, Ordering::Relaxed);
+    T.aes128_rx_ops.store(0, Ordering::Relaxed);
+    T.aes128_rx_bytes.store(0, Ordering::Relaxed);
+    T.aes256_tx_ops.store(0, Ordering::Relaxed);
+    T.aes256_tx_bytes.store(0, Ordering::Relaxed);
+    T.aes256_rx_ops.store(0, Ordering::Relaxed);
+    T.aes256_rx_bytes.store(0, Ordering::Relaxed);
+    T.open_ioctl_fallbacks.store(0, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Algorithm {
@@ -106,6 +210,7 @@ pub fn available() -> bool {
 /// One hardware-resident AES-GCM context.
 pub struct Session {
     id: u32,
+    algorithm: Algorithm,
 }
 
 impl Session {
@@ -121,8 +226,14 @@ impl Session {
             let rc = unsafe {
                 zxsec_sess_alloc(algorithm.raw(), key.as_ptr(), key.len() as u32, &mut id)
             };
+            if rc == -28 {
+                T.sessions_enospc_fallbacks.fetch_add(1, Ordering::Relaxed);
+            }
             decode(rc)?;
-            Ok(Self { id })
+            T.sessions_total_allocated.fetch_add(1, Ordering::Relaxed);
+            T.sessions_active.fetch_add(1, Ordering::Relaxed);
+            T.sessions_alloc_aes_gcm.fetch_add(1, Ordering::Relaxed);
+            Ok(Self { id, algorithm })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -152,7 +263,18 @@ impl Session {
                     tag.as_mut_ptr(),
                 )
             };
-            decode(rc)
+            decode(rc)?;
+            match self.algorithm {
+                Algorithm::Aes128Gcm => {
+                    T.aes128_tx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes128_tx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                }
+                Algorithm::Aes256Gcm => {
+                    T.aes256_tx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes256_tx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -181,7 +303,22 @@ impl Session {
                     tag.as_ptr(),
                 )
             };
-            decode(rc)
+            let decoded = decode(rc);
+            if decoded.is_err() {
+                T.open_ioctl_fallbacks.fetch_add(1, Ordering::Relaxed);
+            }
+            decoded?;
+            match self.algorithm {
+                Algorithm::Aes128Gcm => {
+                    T.aes128_rx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes128_rx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                }
+                Algorithm::Aes256Gcm => {
+                    T.aes256_rx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes256_rx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -197,6 +334,8 @@ impl Drop for Session {
         {
             // SAFETY: `id` came from `zxsec_sess_alloc` and Drop runs once.
             let _ = unsafe { zxsec_sess_free(self.id) };
+            T.sessions_total_released.fetch_add(1, Ordering::Relaxed);
+            T.sessions_active.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
