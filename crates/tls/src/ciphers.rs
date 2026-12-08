@@ -98,16 +98,35 @@ struct Tls13Cipher {
 
 /// AWS-LC's TLS sealing context infers the IV from a first record at sequence zero.
 /// A midstream handoff must instead keep the exported IV and the writer's nonzero sequence.
+fn tls13_cipher(
+    algorithm: &'static aead::Algorithm,
+    key_bytes: &[u8],
+    iv: Iv,
+) -> io::Result<Tls13Cipher> {
+    Ok(Tls13Cipher {
+        key: key(algorithm, key_bytes)?,
+        sec: zxsec_session(algorithm, key_bytes),
+        iv,
+    })
+}
+
 pub(crate) fn tls13_sealer(
     algorithm: &'static aead::Algorithm,
     key_bytes: &[u8],
     iv: Iv,
 ) -> io::Result<Box<dyn MessageEncrypter>> {
-    Ok(Box::new(Tls13Cipher {
-        key: key(algorithm, key_bytes)?,
-        sec: zxsec_session(algorithm, key_bytes),
-        iv,
-    }))
+    Ok(Box::new(tls13_cipher(algorithm, key_bytes, iv)?))
+}
+
+/// Same instance as [`tls13_sealer`], read direction. The transport handoff in
+/// `record::keys` builds its own decrypter from the extracted secrets, so without this the
+/// bulk download path silently stayed on software AES-GCM while only the handshake used SEC.
+pub(crate) fn tls13_opener(
+    algorithm: &'static aead::Algorithm,
+    key_bytes: &[u8],
+    iv: Iv,
+) -> io::Result<Box<dyn MessageDecrypter>> {
+    Ok(Box::new(tls13_cipher(algorithm, key_bytes, iv)?))
 }
 
 impl Tls13Cipher {

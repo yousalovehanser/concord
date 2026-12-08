@@ -91,10 +91,18 @@ fn decrypter(
     suite: SupportedCipherSuite,
     secrets: ConnectionTrafficSecrets,
 ) -> io::Result<Box<dyn MessageDecrypter>> {
+    let gcm: Option<&'static aead::Algorithm> = match &secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { .. } => Some(&aead::AES_128_GCM),
+        ConnectionTrafficSecrets::Aes256Gcm { .. } => Some(&aead::AES_256_GCM),
+        _ => None,
+    };
     let (key, iv) = key_iv(secrets)?;
-    Ok(match suite {
-        SupportedCipherSuite::Tls13(suite) => suite.aead_alg.decrypter(key, iv),
-        SupportedCipherSuite::Tls12(suite) => {
+    Ok(match (suite, gcm) {
+        (SupportedCipherSuite::Tls13(_), Some(algorithm)) => {
+            crate::ciphers::tls13_opener(algorithm, key.as_ref(), iv)?
+        }
+        (SupportedCipherSuite::Tls13(suite), _) => suite.aead_alg.decrypter(key, iv),
+        (SupportedCipherSuite::Tls12(suite), _) => {
             let (fixed, _) = tls12_iv(suite, &iv)?;
             suite.aead_alg.decrypter(key, &fixed)
         }
