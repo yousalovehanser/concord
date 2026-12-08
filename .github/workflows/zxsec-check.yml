@@ -9,6 +9,11 @@ on:
   push:
     branches: ["feat/**"]
 
+# 失败时把编译错误推到 ci-log 分支：匿名访问看不到 job 日志，而这条线本来就是给
+# 「深夜没人看着」的提交用的，错误必须能从仓库里读出来。
+permissions:
+  contents: write
+
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -26,10 +31,27 @@ jobs:
       - name: cargo check (tls + proxy + controller)
         run: |
           set -o pipefail
-          cargo check --locked -p concord-tls -p concord-proxy -p concord-controller 2>&1 | tail -80
+          cargo check --locked -p concord-tls -p concord-proxy -p concord-controller 2>&1 | tee /tmp/lib.log | tail -80
       # 测试代码不在上面的检查里：`cargo check` 只编 lib，`#[cfg(test)]` 里的笔误要等到
       # arm64 那条线跑 `cargo test` 才暴露，白等十几分钟。--all-targets 在 x86 上编一遍。
       - name: cargo check (tls tests)
         run: |
           set -o pipefail
-          cargo check --locked -p concord-tls --all-targets 2>&1 | tail -80
+          cargo check --locked -p concord-tls --all-targets 2>&1 | tee /tmp/tests.log | tail -80
+
+      - name: Publish the failure so it can be read without a login
+        if: failure()
+        run: |
+          set -eu
+          WORK=$(mktemp -d)
+          {
+            echo "commit $(git rev-parse HEAD)"
+            echo "run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            grep -E '^error' -A 8 /tmp/lib.log /tmp/tests.log 2>/dev/null | head -300 || true
+          } > "$WORK/last-failure.txt"
+          cd "$WORK"
+          git init -q && git checkout -q -b ci-log
+          git add last-failure.txt
+          git -c user.name=concord-ci -c user.email=ci@localhost commit -q -m "failure on $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)" || true
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ci-log
