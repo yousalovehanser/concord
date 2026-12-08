@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::support::{Ca, ServerSpec, echo_server, server_config};
 use crate::TlsOptions;
-use crate::fingerprints::ClientFingerprint;
+use crate::fingerprints::{ClientFingerprint, Tls13Fingerprint};
 use crate::reality::RealityClient;
 
 const AES128: u16 = 0x1301;
@@ -35,7 +35,7 @@ fn the_hello_offers_aes_before_chacha() {
     let alpn = vec!["http/1.1".to_owned()];
     let spec = ClientFingerprint::Chrome.spec().unwrap();
     let message = build_client_hello(
-        spec,
+        Tls13Fingerprint::new(spec).unwrap(),
         &HelloParams {
             server_name: Some("node.test"),
             alpn: HelloAlpn::Plain(&alpn),
