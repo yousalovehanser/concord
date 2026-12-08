@@ -1,0 +1,64 @@
+name: build-shim-bench
+
+# Compiles the SEC shim microbenchmark twice: once against the shim as it is
+# now, once against the shim from the commit before it was last changed. Both
+# binaries are static musl aarch64 and link the real zx_sec_shim.c, so running
+# them back to back on the router isolates the shim change from the network.
+#
+#   scp shim_new shim_old root@router:/tmp/ && ssh /tmp/shim_new
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/shim_bench.c"
+      - "crates/zxsec/c/zx_sec_shim.c"
+      - ".github/workflows/shim-bench.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Materialise the previous shim
+        id: prev
+        run: |
+          # Last commit that touched the shim, then its parent: that is the
+          # version running in the core this build is being compared against.
+          LAST=$(git log --format=%H -1 -- crates/zxsec/c/zx_sec_shim.c)
+          PREV=$(git rev-parse "$LAST^")
+          echo "last=$LAST prev=$PREV"
+          git show "$PREV:crates/zxsec/c/zx_sec_shim.c" > /tmp/shim_old.c
+          wc -l /tmp/shim_old.c crates/zxsec/c/zx_sec_shim.c
+          echo "prev=${PREV:0:8}" >> "$GITHUB_OUTPUT"
+
+      - name: Compile both variants
+        run: |
+          docker run --rm -v "$PWD:/src" -v /tmp:/tmp -w /src alpine:3.22 sh -c '
+            apk add --no-cache gcc musl-dev linux-headers >/dev/null &&
+            CFLAGS="-O2 -D_GNU_SOURCE -I crates/zxsec/c -static -pthread" &&
+            gcc $CFLAGS tools/shim_bench.c crates/zxsec/c/zx_sec_shim.c -o shim_new &&
+            gcc $CFLAGS tools/shim_bench.c /tmp/shim_old.c             -o shim_old &&
+            ls -lh shim_new shim_old
+          '
+
+      - name: Sanity check
+        run: |
+          readelf -h shim_new | grep -E "Class|Machine"
+          readelf -d shim_new | grep NEEDED || echo "static, no NEEDED"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shim_bench
+          path: |
+            shim_new
+            shim_old
+          if-no-files-found: error
