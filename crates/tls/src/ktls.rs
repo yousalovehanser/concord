@@ -37,6 +37,7 @@ use tokio::net::TcpStream;
 use crate::TlsConn;
 use crate::record::{Keys, RecordStream};
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::Suite;
 
 const TLS_1_2_VERSION: u16 = 0x0303;
 const TLS_1_3_VERSION: u16 = 0x0304;
@@ -142,22 +143,23 @@ pub fn counters() -> Counters {
 }
 
 /// The key material of one direction, before it becomes a socket option.
-struct Material<'a> {
-    key: &'a [u8],
-    iv: &'a [u8],
+struct Material {
+    key: Vec<u8>,
+    iv: Vec<u8>,
     aes256: bool,
 }
 
-fn material(secrets: &ConnectionTrafficSecrets) -> io::Result<Material<'_>> {
+/// The key material rustls hands over for one direction.
+fn material_of(secrets: &ConnectionTrafficSecrets) -> io::Result<Material> {
     match secrets {
         ConnectionTrafficSecrets::Aes128Gcm { key, iv } => Ok(Material {
-            key: key.as_ref(),
-            iv: iv.as_ref(),
+            key: key.as_ref().to_vec(),
+            iv: iv.as_ref().to_vec(),
             aes256: false,
         }),
         ConnectionTrafficSecrets::Aes256Gcm { key, iv } => Ok(Material {
-            key: key.as_ref(),
-            iv: iv.as_ref(),
+            key: key.as_ref().to_vec(),
+            iv: iv.as_ref().to_vec(),
             aes256: true,
         }),
         // ChaCha20 is a kernel suite too, but no ZTE driver offloads it and the software
@@ -166,33 +168,98 @@ fn material(secrets: &ConnectionTrafficSecrets) -> io::Result<Material<'_>> {
     }
 }
 
+/// The key material this crate's own TLS 1.3 stack derives for one direction.
+fn material_owned(suite: Suite, secret: &[u8]) -> io::Result<Material> {
+    match suite {
+        Suite::Aes128Gcm | Suite::Aes256Gcm => {
+            let (key, iv) = crate::ciphers::tls13_kernel_material(suite, secret)?;
+            Ok(Material {
+                key,
+                iv,
+                aes256: matches!(suite, Suite::Aes256Gcm),
+            })
+        }
+        Suite::ChaCha20Poly1305 => Err(unsupported()),
+    }
+}
+
+fn wire_of(_suite: Suite) -> u16 {
+    TLS_1_3_VERSION
+}
+
 /// Installs the ULP and both directions' keys on a socket that is still whole. The keys are
 /// read before anything is committed, so a cipher the kernel cannot take leaves the socket
 /// usable: `TCP_ULP` either takes or does not, and only after it accepted does a refusal
 /// become fatal.
 fn enable(
     tcp: &TcpStream,
-    version: ProtocolVersion,
-    secrets: &ExtractedSecrets,
+    version: u16,
+    tx: &Material,
+    tx_seq: u64,
+    rx: &Material,
+    rx_seq: u64,
 ) -> Result<(), EnableError> {
     let fd = tcp.as_raw_fd();
-    let version = wire_version(version).map_err(EnableError::Unavailable)?;
-    let (tx_seq, tx) = &secrets.tx;
-    let (rx_seq, rx) = &secrets.rx;
-    let tx = material(tx).map_err(EnableError::Unavailable)?;
-    let rx = material(rx).map_err(EnableError::Unavailable)?;
     kernel::install_ulp(fd).map_err(EnableError::Unavailable)?;
     // Past this point the kernel owns the socket's TLS state; a refusal here is fatal.
-    kernel::set_keys(fd, true, version, tx.key, tx.iv, *tx_seq, tx.aes256)
+    kernel::set_keys(fd, true, version, &tx.key, &tx.iv, tx_seq, tx.aes256)
         .map_err(EnableError::Broken)?;
-    kernel::set_keys(fd, false, version, rx.key, rx.iv, *rx_seq, rx.aes256)
+    kernel::set_keys(fd, false, version, &rx.key, &rx.iv, rx_seq, rx.aes256)
         .map_err(EnableError::Broken)
 }
 
 /// The key schedule, which the kernel cannot continue on its own across a `KeyUpdate`.
-struct Schedule {
-    kernel: KernelConnection<ClientConnectionData>,
-    version: ProtocolVersion,
+enum Schedule {
+    /// rustls ran the handshake.
+    Rustls {
+        kernel: KernelConnection<ClientConnectionData>,
+        version: ProtocolVersion,
+    },
+    /// This crate's own TLS 1.3 stack ran it, for a fingerprint or Reality handshake.
+    Owned {
+        suite: Suite,
+        tx: Vec<u8>,
+        rx: Vec<u8>,
+    },
+}
+
+impl Schedule {
+    fn next_rx(&mut self) -> io::Result<(Material, u64)> {
+        match self {
+            Schedule::Rustls { kernel, .. } => {
+                let (seq, secrets) = kernel.update_rx_secret().map_err(tls_error)?;
+                Ok((material_of(&secrets)?, seq))
+            }
+            Schedule::Owned { suite, rx, .. } => {
+                let secret = crate::ciphers::tls13_next_secret(*suite, rx);
+                let material = material_owned(*suite, &secret)?;
+                *rx = secret;
+                Ok((material, 0))
+            }
+        }
+    }
+
+    fn next_tx(&mut self) -> io::Result<(Material, u64)> {
+        match self {
+            Schedule::Rustls { kernel, .. } => {
+                let (seq, secrets) = kernel.update_tx_secret().map_err(tls_error)?;
+                Ok((material_of(&secrets)?, seq))
+            }
+            Schedule::Owned { suite, tx, .. } => {
+                let secret = crate::ciphers::tls13_next_secret(*suite, tx);
+                let material = material_owned(*suite, &secret)?;
+                *tx = secret;
+                Ok((material, 0))
+            }
+        }
+    }
+
+    fn wire_version(&self) -> u16 {
+        match self {
+            Schedule::Rustls { version, .. } => wire_version(*version).unwrap_or(TLS_1_3_VERSION),
+            Schedule::Owned { .. } => TLS_1_3_VERSION,
+        }
+    }
 }
 
 /// A TLS connection whose records the kernel owns.
@@ -219,18 +286,17 @@ impl Ktls {
     fn new(
         tcp: TcpStream,
         guard: Option<Arc<dyn Send + Sync>>,
-        kernel: KernelConnection<ClientConnectionData>,
+        schedule: Schedule,
         alpn: Option<Vec<u8>>,
     ) -> Self {
-        let version = kernel.protocol_version();
-        let tls13 = version == ProtocolVersion::TLSv1_3;
+        let tls13 = schedule.wire_version() == TLS_1_3_VERSION;
         CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         Ktls {
             tcp,
             _guard: guard,
             alpn,
             tls13,
-            keys: Mutex::new(Schedule { kernel, version }),
+            keys: Mutex::new(schedule),
             handshake: Vec::new(),
             pending: Vec::new(),
             scratch: vec![0u8; MAX_RECORD],
@@ -357,22 +423,13 @@ impl Ktls {
     /// than adjusted in place.
     fn rotate_rx(&mut self) -> io::Result<()> {
         let fd = self.tcp.as_raw_fd();
-        let (seq, secrets, version) = {
+        let (material, seq, version) = {
             let mut keys = lock(&self.keys);
-            let version = keys.version;
-            let (seq, secrets) = keys.kernel.update_rx_secret().map_err(tls_error)?;
-            (seq, secrets, version)
+            let version = keys.wire_version();
+            let (material, seq) = keys.next_rx()?;
+            (material, seq, version)
         };
-        let keys = material(&secrets)?;
-        kernel::set_keys(
-            fd,
-            false,
-            wire_version(version)?,
-            keys.key,
-            keys.iv,
-            seq,
-            keys.aes256,
-        )
+        kernel::set_keys(fd, false, version, &material.key, &material.iv, seq, material.aes256)
     }
 
     /// RFC 8446 4.6.3: the `KeyUpdate` itself goes out under the keys the peer still has,
@@ -387,22 +444,13 @@ impl Ktls {
             KEY_UPDATE_NOT_REQUESTED,
         ];
         kernel::send_control(fd, RECORD_TYPE_HANDSHAKE, &message)?;
-        let (seq, secrets, version) = {
+        let (material, seq, version) = {
             let mut keys = lock(&self.keys);
-            let version = keys.version;
-            let (seq, secrets) = keys.kernel.update_tx_secret().map_err(tls_error)?;
-            (seq, secrets, version)
+            let version = keys.wire_version();
+            let (material, seq) = keys.next_tx()?;
+            (material, seq, version)
         };
-        let keys = material(&secrets)?;
-        kernel::set_keys(
-            fd,
-            true,
-            wire_version(version)?,
-            keys.key,
-            keys.iv,
-            seq,
-            keys.aes256,
-        )
+        kernel::set_keys(fd, true, version, &material.key, &material.iv, seq, material.aes256)
     }
 }
 
@@ -538,6 +586,81 @@ impl Stream for Ktls {
     }
 }
 
+/// What a handshake that did not run under rustls hands to [`adopt`]: the suite, the two
+/// application traffic secrets and where the records stand.
+#[derive(Clone)]
+pub(crate) struct Setup {
+    pub(crate) suite: Suite,
+    pub(crate) tx: Vec<u8>,
+    pub(crate) rx: Vec<u8>,
+    pub(crate) tx_seq: u64,
+    pub(crate) rx_seq: u64,
+    pub(crate) alpn: Option<Vec<u8>>,
+}
+
+/// What [`adopt`] did with the connection.
+pub(crate) enum Takeover {
+    Kernel(TlsConn),
+    /// Nothing was installed: the transport and the material it was offered come back, so
+    /// the caller can build the record stream it would have built anyway.
+    Engine {
+        io: RecordIo<BoxStream>,
+        setup: Setup,
+    },
+}
+
+/// Takes the socket away from a handshake this crate ran itself (a fingerprint or Reality
+/// one) when the kernel will have it. `Engine` gives the transport back untouched, so the
+/// caller can build its usual record stream.
+pub(crate) fn adopt(io: RecordIo<BoxStream>, setup: Setup) -> io::Result<Takeover> {
+    let give_back = |io: RecordIo<BoxStream>, setup: Setup| -> io::Result<Takeover> {
+        Ok(Takeover::Engine { io, setup })
+    };
+    if !enabled() {
+        return give_back(io, setup);
+    }
+    let (tx, rx) = match (
+        material_owned(setup.suite, &setup.tx),
+        material_owned(setup.suite, &setup.rx),
+    ) {
+        (Ok(tx), Ok(rx)) => (tx, rx),
+        _ => return give_back(io, setup),
+    };
+    let version = wire_of(setup.suite);
+    let Some(tcp) = io.get_ref().tcp() else {
+        return give_back(io, setup);
+    };
+    match enable(tcp, version, &tx, setup.tx_seq, &rx, setup.rx_seq) {
+        Ok(()) => {}
+        Err(EnableError::Unavailable(err)) | Err(EnableError::Broken(err)) => {
+            tracing::debug!("[ktls] keeping the userspace record engine: {err}");
+            return give_back(io, setup);
+        }
+    }
+    // The kernel now owns the records: from here a failure cannot fall back.
+    let inner = io.into_inner();
+    let owned = inner.into_tcp().map_err(|_| {
+        io::Error::other("ktls: the transport stopped being a socket after its keys were installed")
+    })?;
+    let (std_tcp, guard) = owned.into_std()?;
+    let tcp = TcpStream::from_std(std_tcp)?;
+    let schedule = Schedule::Owned {
+        suite: setup.suite,
+        tx: setup.tx,
+        rx: setup.rx,
+    };
+    tracing::debug!(
+        tls13 = true,
+        "ktls: the kernel owns this connection's records"
+    );
+    Ok(Takeover::Kernel(TlsConn::Kernel(Box::new(Ktls::new(
+        tcp,
+        guard,
+        schedule,
+        setup.alpn,
+    )))))
+}
+
 /// Finishes a client handshake on whichever record layer this kernel allows. Every exit
 /// other than a successful takeover rebuilds the userspace engine from the same pieces,
 /// so asking for kTLS never costs a working connection.
@@ -552,8 +675,19 @@ pub(crate) fn finish(
     if enabled() && leftover.is_empty() && early.is_empty() {
         // Installed while `io` still owns the socket, so a refusal leaves a connection the
         // userspace engine can still take over.
-        let version = kernel.protocol_version();
-        let attempt = io.get_ref().tcp().map(|tcp| enable(tcp, version, &secrets));
+        let version = wire_version(kernel.protocol_version()).unwrap_or(TLS_1_3_VERSION);
+        let tx = material_of(&secrets.tx.1);
+        let rx = material_of(&secrets.rx.1);
+        let attempt = match (tx, rx) {
+            (Ok(tx), Ok(rx)) => io
+                .get_ref()
+                .tcp()
+                .map(|tcp| enable(tcp, version, &tx, secrets.tx.0, &rx, secrets.rx.0)),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::debug!("[ktls] keeping the userspace record engine: {err}");
+                None
+            }
+        };
         if let Some(outcome) = attempt {
             match outcome {
                 Ok(()) => {
@@ -569,7 +703,11 @@ pub(crate) fn finish(
                     };
                     let (std_tcp, guard) = owned.into_std()?;
                     let tcp = TcpStream::from_std(std_tcp)?;
-                    let ktls = Ktls::new(tcp, guard, kernel, alpn);
+                    let schedule = Schedule::Rustls {
+                        version: kernel.protocol_version(),
+                        kernel,
+                    };
+                    let ktls = Ktls::new(tcp, guard, schedule, alpn);
                     tracing::debug!(
                         tls13 = ktls.is_tls13(),
                         "ktls: the kernel owns this connection's records"

@@ -7,7 +7,8 @@ name: build-concord-arm64-musl-zxsec
 #   concord 同时依赖 aws-lc-rs(CMake) 与 BoringSSL(CMake+Perl+Clang)，
 #   纯 Rust 编不出来；走「原生 aarch64 + 原生 musl」可以完全避开交叉编译。
 #
-# 触发：Actions 页面手动 Run workflow，或 push tag。
+# 触发：Actions 页面手动 Run workflow，push tag，或 push 到 feat/**（每个特性提交
+# 都要有一个能装上路由器的产物，免得为了拿二进制去点网页）。
 
 on:
   workflow_dispatch:
@@ -18,6 +19,7 @@ on:
         default: main
   push:
     tags: ["v*"]
+    branches: ["feat/**"]
 
 permissions:
   contents: read

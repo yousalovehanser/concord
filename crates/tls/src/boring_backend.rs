@@ -306,11 +306,32 @@ impl BoringConnector {
             .handshake(name, RecordIo::new(io), Some(slot.clone()))
             .await?;
         stream.flush().await?;
+        if let Some(setup) = kernel_setup(stream.ssl(), &slot) {
+            // The secrets were only copied, so a refusal below still has them in the slot.
+            match crate::ktls::adopt(detach(&mut stream), setup)? {
+                crate::ktls::Takeover::Kernel(conn) => return Ok(conn),
+                crate::ktls::Takeover::Engine { io, setup } => {
+                    let keys = ciphers::tls13_keys(
+                        setup.suite,
+                        setup.tx,
+                        setup.rx,
+                        setup.tx_seq,
+                        setup.rx_seq,
+                    )?;
+                    return Ok(TlsConn::Record(Box::new(RecordStream::new(
+                        io,
+                        keys,
+                        setup.alpn,
+                        Vec::new(),
+                        Vec::new(),
+                    ))));
+                }
+            }
+        }
         let Some((keys, alpn)) = handoff(stream.ssl(), &slot)? else {
             return Ok(TlsConn::Boring(Box::new(stream)));
         };
-        let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
-        let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
+        let io = detach(&mut stream);
         Ok(TlsConn::Record(Box::new(RecordStream::new(
             io,
             keys,
@@ -330,6 +351,14 @@ impl BoringConnector {
             .handshake(name, RecordIo::new(io), Some(slot.clone()))
             .await?;
         stream.flush().await?;
+        if let Some(setup) = kernel_setup(stream.ssl(), &slot) {
+            match crate::ktls::adopt(detach(&mut stream), setup)? {
+                crate::ktls::Takeover::Kernel(conn) => return Ok(conn),
+                // Refused before the kernel touched anything: BoringSSL keeps the records
+                // and the transport goes back where it was.
+                crate::ktls::Takeover::Engine { io, .. } => *stream.get_mut() = io,
+            }
+        }
         Ok(TlsConn::Buffered(crate::buffered::BufferedTls::boring(
             stream, slot,
         )))
@@ -498,6 +527,43 @@ pub(crate) fn handoff_for(
     };
     let alpn = ssl.selected_alpn_protocol().map(<[u8]>::to_vec);
     Ok(Some((keys, alpn)))
+}
+
+/// Lifts the transport out of BoringSSL, leaving it with a socket that goes nowhere, so the
+/// `SSL` can still be freed without touching the connection's bytes.
+fn detach(stream: &mut BoringStream) -> RecordIo<BoxStream> {
+    let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
+    std::mem::replace(stream.get_mut(), RecordIo::new(placeholder))
+}
+
+/// What kTLS needs out of a finished BoringSSL handshake, when it can take this one: TLS 1.3
+/// under AES-GCM, with the socket quiet and no bytes BoringSSL has yet to hand out. The
+/// secrets are copies, so BoringSSL's own record layer still gets them if the kernel says no.
+fn kernel_setup(ssl: &SslRef, slot: &LogSlot) -> Option<crate::ktls::Setup> {
+    if ssl.version2() != Some(SslVersion::TLS1_3) {
+        return None;
+    }
+    let suite = Suite::from_id(ssl.current_cipher()?.protocol_id())?;
+    // ChaCha20 has no driver here; its key cannot become a socket option.
+    if !matches!(suite, Suite::Aes128Gcm | Suite::Aes256Gcm) {
+        return None;
+    }
+    let state = record_state(ssl, false);
+    if ssl.pending() > 0 || state.buffered || state.closed {
+        return None;
+    }
+    let (tx, rx) = {
+        let logged = lock(slot);
+        (logged.client.clone()?, logged.server.clone()?)
+    };
+    Some(crate::ktls::Setup {
+        suite,
+        tx,
+        rx,
+        tx_seq: state.write_seq,
+        rx_seq: state.read_seq,
+        alpn: ssl.selected_alpn_protocol().map(<[u8]>::to_vec),
+    })
 }
 
 pub(crate) fn peer_chain_der(ssl: &SslRef) -> Vec<Vec<u8>> {

@@ -236,6 +236,25 @@ fn next_secret(suite: Suite, secret: &[u8]) -> Vec<u8> {
     expand_label(&prk, "traffic upd", &[], suite.hash().len())
 }
 
+/// The `KeyUpdate` step for a caller outside the record layer: kTLS keeps the schedule and
+/// installs the new keys on the socket itself.
+pub(crate) fn tls13_next_secret(suite: Suite, secret: &[u8]) -> Vec<u8> {
+    next_secret(suite, secret)
+}
+
+/// The key and the twelve-byte nonce base the kernel wants for one direction, derived the
+/// way the record layer derives them. Reported so the kernel can do the records instead.
+pub(crate) fn tls13_kernel_material(
+    suite: Suite,
+    secret: &[u8],
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let prk = prk_from_secret(suite.hash(), secret);
+    Ok((
+        expand_label(&prk, "key", &[], suite.key_len()),
+        expand_label(&prk, "iv", &[], NONCE_LEN),
+    ))
+}
+
 impl KeySchedule for Tls13Schedule {
     fn next_tx(&mut self) -> io::Result<Box<dyn MessageEncrypter>> {
         self.tx = next_secret(self.suite, &self.tx);

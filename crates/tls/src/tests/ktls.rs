@@ -115,3 +115,46 @@ async fn the_kernel_counts_the_records_it_handled() {
     );
     assert_eq!(after.decrypt_error, before.decrypt_error, "a record failed to decrypt");
 }
+
+/// The fingerprint handshake is BoringSSL's, and its traffic secrets come from the keylog
+/// rather than from rustls's `ExtractedSecrets`; both callers must still end up on the
+/// kernel, one taking the socket from BoringSSL's record layer and one from the buffered
+/// wrapper a proxy stack builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fingerprint_handshake_reaches_the_kernel_too() {
+    let ca = Ca::new();
+    let leaf = ca.leaf(&["node.test"]);
+    for buffered in [false, true] {
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&leaf));
+        let options = TlsOptions {
+            server_name: Some("node.test".into()),
+            client_fingerprint: Some(crate::ClientFingerprint::Chrome),
+            ..TlsOptions::default()
+        };
+        let connector = crate::TlsConnector::new(options, ca.trust()).unwrap();
+        let (client, server) = concord_test_support::tcp_pair().await;
+        let accepted = tokio::spawn(async move { acceptor.accept(server).await.unwrap() });
+        let io = Box::new(client) as BoxStream;
+        let conn = if buffered {
+            connector.connect_unaligned(io, "node.test").await
+        } else {
+            connector.connect(io, "node.test").await
+        };
+        let mut conn = conn.unwrap();
+        let mut server = accepted.await.unwrap();
+        if !matches!(&conn, TlsConn::Kernel(_)) {
+            eprintln!("ktls: this kernel has no TLS ULP; the fingerprint handshake stayed in userspace");
+            return;
+        }
+        conn.write_all(b"ping").await.unwrap();
+        conn.flush().await.unwrap();
+        let mut ping = [0u8; 4];
+        server.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        server.flush().await.unwrap();
+        let mut pong = [0u8; 4];
+        conn.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
+    }
+}
