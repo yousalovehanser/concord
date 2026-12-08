@@ -564,21 +564,25 @@ impl AsyncWrite for Ktls {
     }
 }
 
-/// Whether a kernel connection offers its socket to `relay` for splice. Splice skips this
-/// module's read path, and a control record that arrives mid-stream would then be decrypted
-/// by the kernel with no one to read its type, so `CONCORD_KTLS_SPLICE=0` keeps every record
-/// on the recvmsg path.
+/// Whether a kernel connection offers its socket to `relay` for splice.
+///
+/// Off by default: splice skips this module's read path, so a control record that arrives
+/// mid-stream - a `KeyUpdate`, which only this module can answer - is decrypted by the
+/// kernel with no one to read its content type, and every record after it fails. Byte
+/// counters on this SoC put the copy splice avoids at nothing measurable (26-28 MB per
+/// CPU-second either way, for a 335 MB transfer), so the hazard buys nothing.
+/// `CONCORD_KTLS_SPLICE=1` takes it anyway.
 fn splicable() -> bool {
     static SPLICABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SPLICABLE.get_or_init(|| {
         std::env::var("CONCORD_KTLS_SPLICE")
             .map(|value| {
-                !matches!(
+                matches!(
                     value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "off" | "false" | "no"
+                    "1" | "on" | "true" | "yes"
                 )
             })
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 
