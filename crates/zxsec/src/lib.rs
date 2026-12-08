@@ -31,6 +31,86 @@ unsafe extern "C" {
         len: usize,
         tag: *const u8,
     ) -> i32;
+    fn zxsec_min_bytes() -> u32;
+    fn zxsec_get_stats(out: *mut BatchStats) -> i32;
+}
+
+/// Device-side submission counters, mirrored from `struct zxsec_stats` in the C
+/// bridge. `submits` counts ioctls, not operations: coalescing is what makes the
+/// two diverge.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BatchStats {
+    pub submit_one_ok: u64,
+    pub submit_one_fallback: u64,
+    pub batch_ioctls: u64,
+    pub batch_ops: u64,
+    pub coalesced_batches: u64,
+    pub coalesced_ops: u64,
+    pub max_batch: u64,
+    pub lanes: u32,
+    pub min_bytes: u32,
+    pub batching: u32,
+    pad: u32,
+}
+
+impl BatchStats {
+    /// Total `ZX_SEC_IOC_*` submissions of AEAD work.
+    pub fn submits(&self) -> u64 {
+        self.submit_one_ok + self.batch_ioctls
+    }
+
+    /// Total operations those submissions carried.
+    pub fn ops(&self) -> u64 {
+        self.submit_one_ok + self.batch_ops
+    }
+}
+
+/// Submission counters for the `/zxsec` batch block.
+pub fn batch_stats() -> BatchStats {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = BatchStats::default();
+        // SAFETY: `out` is a valid, correctly sized out parameter.
+        if unsafe { zxsec_get_stats(&mut out) } == 0 {
+            return out;
+        }
+        BatchStats::default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        BatchStats::default()
+    }
+}
+
+/// Smallest payload the device is worth for, in bytes. Zero means every packet
+/// goes to SEC; the bridge picks 512 B on the PD0 mux and 256 B on dedicated
+/// queues, and `CONCORD_ZXSEC_MIN_BYTES` overrides both.
+pub fn min_hw_bytes() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: no arguments, idempotent initialisation on the C side.
+        usize::try_from(unsafe { zxsec_min_bytes() }).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Counts a packet that stayed in software purely because it was below the
+/// device cutoff, so the dashboard can tell it apart from a real fallback.
+pub fn note_short_tx(bytes: usize) {
+    T.short_tx_ops.fetch_add(1, Ordering::Relaxed);
+    T.short_tx_bytes
+        .fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// RX counterpart of [`note_short_tx`].
+pub fn note_short_rx(bytes: usize) {
+    T.short_rx_ops.fetch_add(1, Ordering::Relaxed);
+    T.short_rx_bytes
+        .fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
 const ZX_SEC_ALG_AES_128_GCM: u32 = 1;
@@ -56,6 +136,10 @@ pub struct Telemetry {
     pub aes256_rx_ops: u64,
     pub aes256_rx_bytes: u64,
     pub open_ioctl_fallbacks: u64,
+    pub short_tx_ops: u64,
+    pub short_tx_bytes: u64,
+    pub short_rx_ops: u64,
+    pub short_rx_bytes: u64,
 }
 
 static T: TelemetryAtomics = TelemetryAtomics::new();
@@ -75,6 +159,10 @@ struct TelemetryAtomics {
     aes256_rx_ops: AtomicU64,
     aes256_rx_bytes: AtomicU64,
     open_ioctl_fallbacks: AtomicU64,
+    short_tx_ops: AtomicU64,
+    short_tx_bytes: AtomicU64,
+    short_rx_ops: AtomicU64,
+    short_rx_bytes: AtomicU64,
 }
 
 impl TelemetryAtomics {
@@ -94,6 +182,10 @@ impl TelemetryAtomics {
             aes256_rx_ops: AtomicU64::new(0),
             aes256_rx_bytes: AtomicU64::new(0),
             open_ioctl_fallbacks: AtomicU64::new(0),
+            short_tx_ops: AtomicU64::new(0),
+            short_tx_bytes: AtomicU64::new(0),
+            short_rx_ops: AtomicU64::new(0),
+            short_rx_bytes: AtomicU64::new(0),
         }
     }
 }
@@ -114,6 +206,10 @@ fn snapshot() -> Telemetry {
         aes256_rx_ops: T.aes256_rx_ops.load(Ordering::Relaxed),
         aes256_rx_bytes: T.aes256_rx_bytes.load(Ordering::Relaxed),
         open_ioctl_fallbacks: T.open_ioctl_fallbacks.load(Ordering::Relaxed),
+        short_tx_ops: T.short_tx_ops.load(Ordering::Relaxed),
+        short_tx_bytes: T.short_tx_bytes.load(Ordering::Relaxed),
+        short_rx_ops: T.short_rx_ops.load(Ordering::Relaxed),
+        short_rx_bytes: T.short_rx_bytes.load(Ordering::Relaxed),
     }
 }
 
@@ -137,6 +233,10 @@ pub fn reset_telemetry() {
     T.aes256_rx_ops.store(0, Ordering::Relaxed);
     T.aes256_rx_bytes.store(0, Ordering::Relaxed);
     T.open_ioctl_fallbacks.store(0, Ordering::Relaxed);
+    T.short_tx_ops.store(0, Ordering::Relaxed);
+    T.short_tx_bytes.store(0, Ordering::Relaxed);
+    T.short_rx_ops.store(0, Ordering::Relaxed);
+    T.short_rx_bytes.store(0, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

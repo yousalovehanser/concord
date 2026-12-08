@@ -167,5 +167,11 @@ struct zx_sec_batch {
 #define ZX_SEC_IOC_ALLOC_SESS	_IOWR(ZX_SEC_IOC_MAGIC, 0x03, struct zx_sec_sess_req)
 #define ZX_SEC_IOC_FREE_SESS	_IOW(ZX_SEC_IOC_MAGIC, 0x04, __u32)
 #define ZX_SEC_IOC_SUBMIT_BATCH	_IOWR(ZX_SEC_IOC_MAGIC, 0x05, struct zx_sec_batch)
+/*
+ * Lockless single-op submission: one copy_from_user of struct zx_sec_op and one
+ * 4-byte status put_user, skipping the batch header entirely. Kernels that do
+ * not know the command return ENOTTY, so callers must keep the batch path.
+ */
+#define ZX_SEC_IOC_SUBMIT_ONE	_IOWR(ZX_SEC_IOC_MAGIC, 0x06, struct zx_sec_op)
 
 #endif /* _UAPI_LINUX_ZX279133_SEC_H */

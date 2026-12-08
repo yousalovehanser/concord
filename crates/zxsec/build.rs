@@ -8,6 +8,9 @@ fn main() {
         return;
     }
 
+    // The bridge now keeps a pthread mutex/condvar per lane and per device.
+    println!("cargo:rustc-link-lib=pthread");
+
     cc::Build::new()
         .file("c/zx_sec_shim.c")
         .include("c")

@@ -83,7 +83,9 @@ impl PacketKey for SecPacketKey {
         payload: &mut [u8],
     ) -> Result<Tag, rustls::Error> {
         let nonce = self.nonce(packet_number);
-        if let Ok(mut guard) = self.sec.lock() {
+        if below_device_cutoff(payload.len()) {
+            concord_zxsec::note_short_tx(payload.len());
+        } else if let Ok(mut guard) = self.sec.lock() {
             let mut failure = None;
             if let Some(sec) = guard.as_mut() {
                 let mut tag = [0u8; TAG_LEN];
@@ -134,7 +136,9 @@ impl PacketKey for SecPacketKey {
             .ok_or(rustls::Error::DecryptError)?;
         let mut hardware_ok = false;
         let mut hardware_error = None;
-        if let Ok(mut guard) = self.sec.lock() {
+        if below_device_cutoff(payload.len()) {
+            concord_zxsec::note_short_rx(payload.len());
+        } else if let Ok(mut guard) = self.sec.lock() {
             if let Some(sec) = guard.as_mut() {
                 let (ciphertext, tag) = payload.split_at_mut(split);
                 let mut tag_bytes = [0u8; TAG_LEN];
@@ -209,6 +213,17 @@ fn zx_session(algorithm: ZxAlgorithm, key_bytes: &[u8]) -> Option<ZxSession> {
             note_once(&format!("[zxsec] QUIC hardware session unavailable: {error}"));
             None
         }
+    }
+}
+
+/// Packets shorter than this are cheaper in software than in a device round trip: the
+/// ioctl alone is ~12 us on PD0, while aws-lc seals a 40-byte ACK in about one. The
+/// bridge reports 512 B for the shared PD0 mux and 256 B for dedicated queues;
+/// `CONCORD_ZXSEC_MIN_BYTES=0` sends every packet to SEC again.
+fn below_device_cutoff(len: usize) -> bool {
+    match concord_zxsec::min_hw_bytes() {
+        0 => false,
+        cutoff => len < cutoff,
     }
 }
 

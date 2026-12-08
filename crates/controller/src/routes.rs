@@ -715,13 +715,13 @@ fn zxsec_max_sessions(text: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn zxsec_dir(ops: u64, bytes: u64, ioctl_fallbacks: u64) -> Value {
+fn zxsec_dir(ops: u64, bytes: u64, ioctl_fallbacks: u64, short_ops: u64) -> Value {
     json!({
         "hw_ops": ops,
         "hw_bytes": bytes,
-        "sw_ops": 0,
+        "sw_ops": short_ops,
         "sw_bytes": 0,
-        "sw_fallback_short": 0,
+        "sw_fallback_short": short_ops,
         "sw_fallback_oversize": 0,
         "sw_fallback_slot_busy": 0,
         "sw_fallback_closed": 0,
@@ -749,26 +749,28 @@ fn zxsec_payload() -> Value {
         .unwrap_or(0);
     let max_sessions = zxsec_max_sessions(&stats);
 
+    let batch = concord_zxsec::batch_stats();
     let dataplane = json!({
         "aes_gcm": {
             "tx": zxsec_dir(t.aes128_tx_ops + t.aes256_tx_ops,
-                            t.aes128_tx_bytes + t.aes256_tx_bytes, 0),
+                            t.aes128_tx_bytes + t.aes256_tx_bytes, 0,
+                            t.short_tx_ops),
             "rx": zxsec_dir(t.aes128_rx_ops + t.aes256_rx_ops,
                             t.aes128_rx_bytes + t.aes256_rx_bytes,
-                            t.open_ioctl_fallbacks),
+                            t.open_ioctl_fallbacks, t.short_rx_ops),
         },
-        "aes_ccm": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
-        "aes_ctr": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
-        "aes_cbc": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
-        "aes_ecb": { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
-        "sm4":     { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
-        "hmac":    { "tx": zxsec_dir(0, 0, 0), "rx": zxsec_dir(0, 0, 0) },
+        "aes_ccm": { "tx": zxsec_dir(0, 0, 0, 0), "rx": zxsec_dir(0, 0, 0, 0) },
+        "aes_ctr": { "tx": zxsec_dir(0, 0, 0, 0), "rx": zxsec_dir(0, 0, 0, 0) },
+        "aes_cbc": { "tx": zxsec_dir(0, 0, 0, 0), "rx": zxsec_dir(0, 0, 0, 0) },
+        "aes_ecb": { "tx": zxsec_dir(0, 0, 0, 0), "rx": zxsec_dir(0, 0, 0, 0) },
+        "sm4":     { "tx": zxsec_dir(0, 0, 0, 0), "rx": zxsec_dir(0, 0, 0, 0) },
+        "hmac":    { "tx": zxsec_dir(0, 0, 0, 0), "rx": zxsec_dir(0, 0, 0, 0) },
         "batch": {
-            "submits": 0,
-            "total_ops": 0,
-            "coalesced_batches": 0,
-            "coalesced_ops": 0,
-            "max_batch_size": 0,
+            "submits": batch.submits(),
+            "total_ops": batch.ops(),
+            "coalesced_batches": batch.coalesced_batches,
+            "coalesced_ops": batch.coalesced_ops,
+            "max_batch_size": batch.max_batch,
         },
     });
 

@@ -31,17 +31,33 @@
  * ioctl stays inside the lane lock because the region it describes must not be
  * rewritten while the device is reading it.
  *
- * Batching (ZX_SEC_IOC_SUBMIT_BATCH with count > 1) is deliberately not used
- * here: rustls hands us one packet at a time through `PacketKey`, so a batch
- * would always have count == 1. The 2.2x that batching buys needs the caller
- * to accumulate packets, which means quinn's receive/transmit loops, not this
- * layer.
+ * 3. What the lanes cannot fix is the syscall itself, and the 1.4 KB packets
+ *    that QUIC and TLS1.3 hand down are far too small to amortise it. Two
+ *    things from zte/mihomo-zte's go-zx279133-sec close that gap without
+ *    changing the lane layout:
+ *
+ *    - ZX_SEC_IOC_SUBMIT_ONE (0x06) submits one descriptor with a single
+ *      copy_from_user and a 4-byte status put_user, instead of the batch
+ *      header plus the descriptor array. Kernels that predate the command
+ *      answer ENOTTY once, and the batch path stays, so older firmware is
+ *      unaffected.
+ *    - A zero-delay Leader/Follower micro-batcher over the whole device: when
+ *      no ioctl is in flight the arriving thread runs immediately as the
+ *      leader (no timer, no added latency); threads that arrive while the
+ *      leader is inside the kernel queue up and are submitted together as one
+ *      batch when it returns. The lanes already guarantee that no two callers
+ *      share arena bytes, so only descriptors have to be coalesced.
+ *
+ * Both are observable through zxsec_get_stats() and switchable at runtime:
+ * CONCORD_ZXSEC_BATCH=0 forces one ioctl per op, CONCORD_ZXSEC_MIN_BYTES sets
+ * the smallest payload worth a device round trip (0 keeps every packet on SEC).
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -54,14 +70,20 @@
  * has one PD0 queue and 4 threads already reach its parallelism ceiling. */
 #define ZXSEC_MAX_LANES 8U
 #define ZXSEC_ARENA_REQUEST (2U * 1024U * 1024U)
+/* 256 MiB class routers (F7005MV3 and friends) cannot spare a 2 MiB WC map. */
+#define ZXSEC_LOWMEM_ARENA_REQUEST (512U * 1024U)
+#define ZXSEC_LOWMEM_THRESHOLD_KB (384U * 1024U)
 #define ZXSEC_TAG_LEN 16U
-/* The device accepts AAD of 0..128 bytes, so the AAD window in front of the payload has to
- * be that wide. It used to be 64: a QUIC Initial that carries a Retry token has a header
- * longer than that (flags + version + connection ids + token + length), and the payload
- * copy then landed on top of the AAD tail, which the device reported as an authentication
- * failure on an otherwise valid packet. */
+/* The device accepts AAD 0..128, so the reserve must cover the whole window or
+ * a long QUIC header (Retry token) overwrites its own AAD tail. */
 #define ZXSEC_AAD_RESERVE 128U
 #define ZXSEC_OP_ALIGN 64U
+#define ZXSEC_BATCH_MAX 64U
+
+/* Payloads below this are cheaper in software than in a device round trip. The
+ * PD0 1Q-Mux queue has the higher setup cost, so it takes the larger window. */
+#define ZXSEC_MIN_BYTES_SINGLE_QUEUE 512U
+#define ZXSEC_MIN_BYTES_MULTI_QUEUE 256U
 
 /* Off by default: the scrub costs ~9% of every op, and the arena is a private
  * mapping of this process. CONCORD_ZXSEC_SCRUB=1 restores it. */
@@ -74,6 +96,29 @@ struct zxsec_lane {
 	uint32_t cursor;
 };
 
+/* One queued submission. Lives on the waiting thread's stack, so it cannot be
+ * pooled; only the descriptor and the completion flag travel through here. */
+struct zxsec_req {
+	struct zx_sec_op op;
+	int rc;
+	bool done;
+	struct zxsec_req *next;
+};
+
+struct zxsec_batcher {
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+	bool inflight;
+	bool enabled;
+	struct zxsec_req *head;
+	struct zxsec_req *tail;
+	uint64_t ioctls;
+	uint64_t ops;
+	uint64_t coal_batches;
+	uint64_t coal_ops;
+	uint64_t max_batch;
+};
+
 struct zxsec_state {
 	int fd;
 	uint8_t *arena;
@@ -81,9 +126,29 @@ struct zxsec_state {
 	uint32_t lanes;
 	uint32_t lane_bytes;
 	struct zxsec_lane lane[ZXSEC_MAX_LANES];
+	struct zxsec_batcher batch;
 	bool scrub;
 	bool ready;
+	bool no_submit_one;
+	uint32_t min_bytes;
+	uint64_t submit_one_ok;
+	uint64_t submit_one_fallback;
 	int rc;
+};
+
+/* Exposed to Rust; layout is mirrored in src/lib.rs. */
+struct zxsec_stats {
+	uint64_t submit_one_ok;
+	uint64_t submit_one_fallback;
+	uint64_t batch_ioctls;
+	uint64_t batch_ops;
+	uint64_t coalesced_batches;
+	uint64_t coalesced_ops;
+	uint64_t max_batch;
+	uint32_t lanes;
+	uint32_t min_bytes;
+	uint32_t batching;
+	uint32_t _pad;
 };
 
 static struct zxsec_state g_zxsec;
@@ -109,11 +174,48 @@ static uint32_t zxsec_lane_index(void)
 	return (uint32_t)cached;
 }
 
+/* The kernel clamps this to ZX_SEC_MAX_ARENA_SIZE, but asking for 2 MiB on a
+ * 256 MiB box is still a wasted Write-Combining mapping. */
+static uint32_t zxsec_arena_request(void)
+{
+	FILE *f = fopen("/proc/meminfo", "r");
+	char line[128];
+	unsigned long kb = 0;
+	uint32_t size = ZXSEC_ARENA_REQUEST;
+
+	if (f == NULL)
+		return size;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		if (sscanf(line, "MemTotal: %lu kB", &kb) == 1)
+			break;
+	}
+	fclose(f);
+	if (kb > 0 && kb < ZXSEC_LOWMEM_THRESHOLD_KB)
+		size = ZXSEC_LOWMEM_ARENA_REQUEST;
+	return size;
+}
+
+static uint32_t zxsec_min_bytes_from_env(void)
+{
+	const char *env = getenv("CONCORD_ZXSEC_MIN_BYTES");
+
+	if (env != NULL) {
+		char *end = NULL;
+		unsigned long value = strtoul(env, &end, 10);
+
+		if (end != env && *end == '\0')
+			return (uint32_t)value;
+	}
+	return (g_zxsec.info.queue_id == 0) ? ZXSEC_MIN_BYTES_SINGLE_QUEUE
+					    : ZXSEC_MIN_BYTES_MULTI_QUEUE;
+}
+
 static void zxsec_init_once(void)
 {
 	struct zx_sec_arena_req areq;
 	const char *disable;
 	const char *scrub;
+	const char *batch;
 	void *map;
 	uint32_t i;
 	int rc;
@@ -139,7 +241,7 @@ static void zxsec_init_once(void)
 	}
 
 	memset(&areq, 0, sizeof(areq));
-	areq.size = ZXSEC_ARENA_REQUEST;
+	areq.size = zxsec_arena_request();
 	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_INIT_ARENA, &areq) < 0) {
 		g_zxsec.rc = -errno;
 		goto fail;
@@ -183,6 +285,25 @@ static void zxsec_init_once(void)
 		g_zxsec.lane[i].cursor = 0;
 	}
 
+	/* Micro-batching is on by default; CONCORD_ZXSEC_BATCH=0 keeps the
+	 * one-ioctl-per-op path for A/B measurements. */
+	batch = getenv("CONCORD_ZXSEC_BATCH");
+	g_zxsec.batch.enabled = !(batch != NULL && strcmp(batch, "0") == 0);
+	if (g_zxsec.batch.enabled) {
+		rc = pthread_mutex_init(&g_zxsec.batch.mu, NULL);
+		if (rc != 0) {
+			g_zxsec.rc = -rc;
+			goto fail;
+		}
+		rc = pthread_cond_init(&g_zxsec.batch.cv, NULL);
+		if (rc != 0) {
+			pthread_mutex_destroy(&g_zxsec.batch.mu);
+			g_zxsec.rc = -rc;
+			goto fail;
+		}
+	}
+
+	g_zxsec.min_bytes = zxsec_min_bytes_from_env();
 	g_zxsec.ready = true;
 	g_zxsec.rc = 0;
 	return;
@@ -216,18 +337,151 @@ static uint32_t lane_reserve(uint32_t index, uint32_t need)
 	return index * g_zxsec.lane_bytes + off;
 }
 
-static int zxsec_submit(struct zx_sec_op *op)
+/* 0x06 fastpath: one descriptor, one status word, no batch header. Kernels
+ * that predate the command answer ENOTTY and the caller keeps SUBMIT_BATCH. */
+static int zxsec_submit_one_ioctl(struct zx_sec_op *op)
+{
+	int rc;
+
+	if (g_zxsec.no_submit_one)
+		return -ENOTTY;
+	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_SUBMIT_ONE, op) < 0) {
+		rc = -errno;
+		if (rc == -ENOTTY) {
+			g_zxsec.no_submit_one = true;
+			__atomic_fetch_add(&g_zxsec.submit_one_fallback, 1ULL,
+					   __ATOMIC_RELAXED);
+		}
+		return rc;
+	}
+	__atomic_fetch_add(&g_zxsec.submit_one_ok, 1ULL, __ATOMIC_RELAXED);
+	return op->status;
+}
+
+static int zxsec_submit_batch_ioctl(struct zx_sec_op *ops, uint32_t count)
 {
 	struct zx_sec_batch batch;
+	uint32_t i;
+	int rc;
+
+	if (count == 1) {
+		rc = zxsec_submit_one_ioctl(&ops[0]);
+		if (rc != -ENOTTY)
+			return rc;
+	}
 
 	memset(&batch, 0, sizeof(batch));
-	batch.ops_ptr = (uint64_t)(uintptr_t)op;
-	batch.count = 1;
-	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_SUBMIT_BATCH, &batch) < 0)
-		return -errno;
-	if (batch.done != 1)
+	batch.ops_ptr = (uint64_t)(uintptr_t)ops;
+	batch.count = count;
+	if (ioctl(g_zxsec.fd, ZX_SEC_IOC_SUBMIT_BATCH, &batch) < 0) {
+		rc = -errno;
+		for (i = 0; i < count; i++)
+			ops[i].status = rc;
+		return rc;
+	}
+	if (batch.done != count) {
+		for (i = 0; i < count; i++)
+			ops[i].status = -EIO;
 		return -EIO;
-	return op->status;
+	}
+	/* Per-op status is what matters; one bad tag must not fail neighbours. */
+	return 0;
+}
+
+/* Leader: submits its own op alone, then drains everything that arrived while
+ * the device was busy as one batch per round. Leadership is released only when
+ * the queue is empty, always under the batcher lock, so an arriving thread
+ * either joins this drain or becomes the next leader -- never a lost wakeup. */
+static int zxsec_submit_leader(struct zx_sec_op *first)
+{
+	struct zxsec_batcher *b = &g_zxsec.batch;
+	int first_rc = zxsec_submit_batch_ioctl(first, 1);
+
+	pthread_mutex_lock(&b->mu);
+	for (;;) {
+		struct zx_sec_op ops[ZXSEC_BATCH_MAX];
+		struct zxsec_req *reqs[ZXSEC_BATCH_MAX];
+		uint32_t n = 0;
+		uint32_t i;
+
+		while (n < ZXSEC_BATCH_MAX && b->head != NULL) {
+			struct zxsec_req *req = b->head;
+
+			b->head = req->next;
+			if (b->head == NULL)
+				b->tail = NULL;
+			reqs[n] = req;
+			ops[n] = req->op;
+			n++;
+		}
+		if (n == 0) {
+			b->inflight = false;
+			pthread_mutex_unlock(&b->mu);
+			break;
+		}
+
+		__atomic_fetch_add(&b->ioctls, 1ULL, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&b->ops, (uint64_t)n, __ATOMIC_RELAXED);
+		if (n > 1) {
+			uint64_t max;
+
+			__atomic_fetch_add(&b->coal_batches, 1ULL, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&b->coal_ops, (uint64_t)n, __ATOMIC_RELAXED);
+			max = __atomic_load_n(&b->max_batch, __ATOMIC_RELAXED);
+			while ((uint64_t)n > max &&
+			       !__atomic_compare_exchange_n(&b->max_batch, &max,
+							    (uint64_t)n, false,
+							    __ATOMIC_RELAXED,
+							    __ATOMIC_RELAXED)) {
+			}
+		}
+
+		pthread_mutex_unlock(&b->mu);
+		(void)zxsec_submit_batch_ioctl(ops, n);
+		pthread_mutex_lock(&b->mu);
+
+		for (i = 0; i < n; i++) {
+			reqs[i]->op = ops[i];
+			reqs[i]->rc = ops[i].status;
+			reqs[i]->done = true;
+		}
+		pthread_cond_broadcast(&b->cv);
+	}
+	return first_rc;
+}
+
+/* Everything submitted here already lives in a private lane region, so
+ * coalescing only ever moves 64-byte descriptors. */
+static int zxsec_submit(struct zx_sec_op *op)
+{
+	struct zxsec_batcher *b = &g_zxsec.batch;
+	struct zxsec_req req;
+
+	if (!b->enabled)
+		return zxsec_submit_batch_ioctl(op, 1);
+
+	pthread_mutex_lock(&b->mu);
+	if (!b->inflight) {
+		b->inflight = true;
+		pthread_mutex_unlock(&b->mu);
+		return zxsec_submit_leader(op);
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.op = *op;
+	req.next = NULL;
+	if (b->tail != NULL)
+		b->tail->next = &req;
+	else
+		b->head = &req;
+	b->tail = &req;
+
+	while (!req.done)
+		pthread_cond_wait(&b->cv, &b->mu);
+	pthread_mutex_unlock(&b->mu);
+
+	*op = req.op;
+	return req.rc;
 }
 
 int zxsec_sess_alloc(uint32_t alg, const uint8_t *key, uint32_t key_len,
@@ -275,9 +529,8 @@ int zxsec_sess_free(uint32_t sess)
 	return rc;
 }
 
-/* Shared body for seal/open: `dir` picks the hardware direction, and
- * `tag_is_input` says whether the tag was received (decrypt) or is produced
- * (encrypt). */
+/* Shared body for seal/open: `dir` picks the hardware direction, and the tag is
+ * produced on encrypt and consumed on decrypt. */
 static int zxsec_aead(uint8_t dir, uint32_t sess, const uint8_t *nonce,
 		      const uint8_t *aad, size_t aad_len, uint8_t *buf,
 		      size_t len, uint8_t *tag)
@@ -290,8 +543,7 @@ static int zxsec_aead(uint8_t dir, uint32_t sess, const uint8_t *nonce,
 
 	if (nonce == NULL || buf == NULL || tag == NULL)
 		return -EINVAL;
-	if (aad_len > ZXSEC_AAD_RESERVE ||
-	    len > ZX_SEC_MAX_DATA_LEN - ZXSEC_TAG_LEN)
+	if (aad_len > ZXSEC_AAD_RESERVE || len > ZX_SEC_MAX_DATA_LEN - ZXSEC_TAG_LEN)
 		return -EMSGSIZE;
 	if (aad_len > 0 && aad == NULL)
 		return -EINVAL;
@@ -351,4 +603,42 @@ int zxsec_aead_open(uint32_t sess, const uint8_t *nonce,
 {
 	return zxsec_aead(ZX_SEC_DIR_DECRYPT, sess, nonce, aad, aad_len, buf, len,
 			  (uint8_t *)(uintptr_t)tag);
+}
+
+/* Small-payload cutoff in bytes. Rust checks this before entering the device so
+ * a 40-byte QUIC ACK never pays a ~12 us ioctl. CONCORD_ZXSEC_MIN_BYTES=0 puts
+ * every packet back on SEC for A/B runs. */
+uint32_t zxsec_min_bytes(void)
+{
+	int rc = zxsec_global_init();
+
+	if (rc != 0)
+		return 0;
+	return g_zxsec.min_bytes;
+}
+
+int zxsec_get_stats(struct zxsec_stats *out)
+{
+	int rc = zxsec_global_init();
+
+	if (out == NULL)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (rc != 0)
+		return rc;
+	out->submit_one_ok =
+		__atomic_load_n(&g_zxsec.submit_one_ok, __ATOMIC_RELAXED);
+	out->submit_one_fallback =
+		__atomic_load_n(&g_zxsec.submit_one_fallback, __ATOMIC_RELAXED);
+	out->batch_ioctls = __atomic_load_n(&g_zxsec.batch.ioctls, __ATOMIC_RELAXED);
+	out->batch_ops = __atomic_load_n(&g_zxsec.batch.ops, __ATOMIC_RELAXED);
+	out->coalesced_batches =
+		__atomic_load_n(&g_zxsec.batch.coal_batches, __ATOMIC_RELAXED);
+	out->coalesced_ops =
+		__atomic_load_n(&g_zxsec.batch.coal_ops, __ATOMIC_RELAXED);
+	out->max_batch = __atomic_load_n(&g_zxsec.batch.max_batch, __ATOMIC_RELAXED);
+	out->lanes = g_zxsec.lanes;
+	out->min_bytes = g_zxsec.min_bytes;
+	out->batching = g_zxsec.batch.enabled ? 1U : 0U;
+	return 0;
 }
