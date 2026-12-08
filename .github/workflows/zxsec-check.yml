@@ -27,3 +27,9 @@ jobs:
         run: |
           set -o pipefail
           cargo check --locked -p concord-tls -p concord-proxy -p concord-controller 2>&1 | tail -80
+      # 测试代码不在上面的检查里：`cargo check` 只编 lib，`#[cfg(test)]` 里的笔误要等到
+      # arm64 那条线跑 `cargo test` 才暴露，白等十几分钟。--all-targets 在 x86 上编一遍。
+      - name: cargo check (tls tests)
+        run: |
+          set -o pipefail
+          cargo check --locked -p concord-tls --all-targets 2>&1 | tail -80
