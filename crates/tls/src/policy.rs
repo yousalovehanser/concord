@@ -65,7 +65,7 @@ pub(crate) fn chacha_first() -> bool {
 /// behind it. Everything else about the hello (extension set, GREASE, permutation, key
 /// shares, ALPS, certificate compression) is the same code REALITY already sends to real
 /// servers.
-pub(crate) fn own_hello() -> bool {
+pub fn own_hello() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("CONCORD_TLS13_HELLO")
