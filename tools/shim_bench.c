@@ -62,28 +62,38 @@ static uint64_t now_ns(void)
 static void *worker(void *raw)
 {
 	struct job *j = raw;
+	uint8_t *tmpl = malloc(j->payload);
 	uint8_t *buf = malloc(j->payload);
-	uint8_t *tag = malloc(TAG_LEN);
+	uint8_t *tag = calloc(1, TAG_LEN);
 	uint8_t nonce[12] = { 0 };
 	uint8_t aad[32];
 	uint64_t t0;
 	uint32_t i;
+	int rc;
 
-	if (buf == NULL || tag == NULL) {
+	if (tmpl == NULL || buf == NULL || tag == NULL) {
 		j->rc = -1;
 		return NULL;
 	}
-	memset(buf, 0x5a, j->payload);
-	memset(tag, 0, TAG_LEN);
+	memset(tmpl, 0x5a, j->payload);
 	memset(aad, 0x11, sizeof(aad));
+
+	/* open() writes plaintext back into the buffer, so every op starts from a
+	 * fresh copy of the template. Both variants pay the same memcpy. */
+	if (j->dir == 1) {
+		rc = zxsec_aead_seal(j->sess, nonce, aad, sizeof(aad),
+				     tmpl, j->payload, tag);
+		if (rc != 0) {
+			j->rc = rc;
+			return NULL;
+		}
+	}
+	memcpy(buf, tmpl, j->payload);
 	j->rc = 0;
 
 	t0 = now_ns();
 	for (i = 0; i < j->iters; i++) {
-		int rc;
-
-		nonce[11] = (uint8_t)i;
-		nonce[10] = (uint8_t)(i >> 8);
+		memcpy(buf, tmpl, j->payload);
 		if (j->dir == 0)
 			rc = zxsec_aead_seal(j->sess, nonce, aad, sizeof(aad),
 					     buf, j->payload, tag);
@@ -96,6 +106,7 @@ static void *worker(void *raw)
 		}
 	}
 	j->ns = now_ns() - t0;
+	free(tmpl);
 	free(buf);
 	free(tag);
 	return NULL;
