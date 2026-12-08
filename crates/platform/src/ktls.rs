@@ -8,9 +8,6 @@
 //! Everything reports `Unsupported` where the kernel has no such ULP, which is the signal
 //! the caller uses to keep its userspace record engine.
 
-use std::io;
-use std::os::fd::RawFd;
-
 /// What `/proc/net/tls_stat` reports, zeroed where the kernel has no kTLS.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Counters {
@@ -199,7 +196,8 @@ mod sys {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = control.0.len();
+        // `socklen_t` on musl, `size_t` on glibc: `as _` follows whichever this is.
+        msg.msg_controllen = control.0.len() as _;
         // SAFETY: every pointer in `msg` refers to a live local of the right length.
         let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
         if n < 0 {
@@ -245,14 +243,14 @@ mod sys {
         msg.msg_control = control.0.as_mut_ptr().cast();
         // SAFETY: the buffer holds one `cmsghdr` plus a byte with room to spare.
         unsafe {
-            msg.msg_controllen = libc::CMSG_SPACE(1) as usize;
+            msg.msg_controllen = libc::CMSG_SPACE(1) as _;
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             if cmsg.is_null() {
                 return Err(invalid("ktls: no room for a control message"));
             }
             (*cmsg).cmsg_level = SOL_TLS;
             (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(1) as usize;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
             std::ptr::write(libc::CMSG_DATA(cmsg), kind);
         }
         // SAFETY: the pointers above are live for the call.

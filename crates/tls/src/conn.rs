@@ -98,7 +98,7 @@ impl TlsConn {
             TlsConn::Record(stream) => stream.has_pending_plaintext(),
             TlsConn::Boring(stream) => boring_backend::pending_plaintext(stream) > 0,
             TlsConn::Tls13(stream) => stream.has_pending_plaintext(),
-            TlsConn::Kernel(_) => false,
+            TlsConn::Kernel(stream) => stream.has_pending_plaintext(),
         }
     }
 
@@ -108,7 +108,7 @@ impl TlsConn {
             TlsConn::Record(stream) => stream.drain_plaintext(out),
             TlsConn::Boring(stream) => boring_backend::drain_plaintext(stream, out),
             TlsConn::Tls13(stream) => stream.drain_plaintext(out),
-            TlsConn::Kernel(_) => {}
+            TlsConn::Kernel(stream) => stream.drain_plaintext(out),
         }
     }
 }
@@ -154,8 +154,18 @@ impl AsyncWrite for TlsConn {
 }
 
 impl Stream for TlsConn {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+    concord_common::stream_policy!(own: tcp, into_split;
+        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr, needs_handshake, direct, into_tcp);
+
+    /// Only a kernel connection can be spliced: its socket carries plaintext in both
+    /// directions and the kernel does the encryption, while every other record layer here
+    /// would have its bytes bypassed.
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        match self {
+            TlsConn::Kernel(stream) => concord_common::Stream::tcp(&**stream),
+            _ => None,
+        }
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         match *self {

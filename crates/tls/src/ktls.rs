@@ -249,6 +249,16 @@ impl Ktls {
         self.tls13
     }
 
+    /// Plaintext this side already holds, which `relay` must take before it splices: after a
+    /// splice the socket is read directly and these bytes would never be seen again.
+    pub(crate) fn has_pending_plaintext(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn drain_plaintext(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.pending);
+    }
+
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<(usize, Option<u8>)>> {
         let fd = self.tcp.as_raw_fd();
         loop {
@@ -501,7 +511,16 @@ impl AsyncWrite for Ktls {
 }
 
 impl Stream for Ktls {
-    concord_common::stream_policy!(default: all);
+    concord_common::stream_policy!(
+        own: tcp;
+        default: read_requirements, write_requirements, poll_read_buffer,
+            poll_write_buffer, peer_addr, needs_handshake, direct, into_split, into_tcp);
+
+    /// The socket is bare TCP with the kernel doing the records, which is exactly what
+    /// `relay` splices between: plaintext in and out, ciphertext on the wire, no copy.
+    fn tcp(&self) -> Option<&TcpStream> {
+        Some(self.tcp.as_ref())
+    }
 }
 
 /// Finishes a client handshake on whichever record layer this kernel allows. Every exit
