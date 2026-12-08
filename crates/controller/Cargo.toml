@@ -16,6 +16,7 @@ concord-api = { workspace = true }
 concord-common = { workspace = true, features = ["io"] }
 concord-platform = { workspace = true }
 concord-proto = { workspace = true }
+concord-tls = { workspace = true }
 concord-zxsec = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }

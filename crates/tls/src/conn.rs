@@ -58,6 +58,18 @@ impl TlsConn {
         }
     }
 
+    /// Which record layer ended up carrying this connection. Logged at debug, and the only
+    /// way to tell from outside whether an offer to the kernel was taken.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TlsConn::Buffered(_) => "buffered",
+            TlsConn::Record(_) => "record",
+            TlsConn::Boring(_) => "boring",
+            TlsConn::Tls13(_) => "tls13",
+            TlsConn::Kernel(_) => "kernel",
+        }
+    }
+
     pub fn is_tls13(&self) -> bool {
         match self {
             TlsConn::Buffered(stream) => stream.is_tls13(),

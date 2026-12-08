@@ -750,6 +750,7 @@ fn zxsec_payload() -> Value {
     let max_sessions = zxsec_max_sessions(&stats);
 
     let batch = concord_zxsec::batch_stats();
+    let ktls = concord_tls::ktls_counters();
     let dataplane = json!({
         "aes_gcm": {
             "tx": zxsec_dir(t.aes128_tx_ops + t.aes256_tx_ops,
@@ -778,6 +779,15 @@ fn zxsec_payload() -> Value {
         "enabled": enabled,
         "disabled_by_env": disabled_by_env,
         "ktls_available": stats.contains("kTLS SG ZC"),
+        "tls": {
+            // Whether this process offers its sockets to the kernel, and what the kernel
+            // did with them. `records` is `/proc/net/tls_stat`, so it counts the whole
+            // box, not this process: anything else speaking TLS shows up here too.
+            "ktls_enabled": concord_tls::ktls_enabled(),
+            "kernel_connections": ktls.connections,
+            "records": { "tx": ktls.tx_sw + ktls.tx_device, "rx": ktls.rx_sw + ktls.rx_device },
+            "decrypt_errors": ktls.decrypt_error,
+        },
         "aes_priority_preferred": std::env::var("CONCORD_TLS13_CHACHA").as_deref() != Ok("1"),
         "device": {
             "path": "/dev/zx279133-sec",

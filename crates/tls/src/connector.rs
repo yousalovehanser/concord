@@ -457,6 +457,12 @@ impl TlsConnector {
         if !aligned {
             conn.set_unaligned();
         }
+        tracing::debug!(
+            layer = conn.kind(),
+            kernel_offered = kernel,
+            buffered = reads == Reads::Buffered,
+            "tls: handshake done"
+        );
         Ok(conn)
     }
 }

@@ -542,21 +542,30 @@ fn detach(stream: &mut BoringStream) -> RecordIo<BoxStream> {
 /// under AES-GCM, with the socket quiet and no bytes BoringSSL has yet to hand out. The
 /// secrets are copies, so BoringSSL's own record layer still gets them if the kernel says no.
 fn kernel_setup(ssl: &SslRef, slot: &LogSlot) -> Option<crate::ktls::Setup> {
-    if ssl.version2() != Some(SslVersion::TLS1_3) {
-        return None;
+    fn decline(why: &str) -> Option<crate::ktls::Setup> {
+        tracing::debug!("[ktls] the fingerprint handshake keeps its records: {why}");
+        None
     }
-    let suite = Suite::from_id(ssl.current_cipher()?.protocol_id())?;
+    if ssl.version2() != Some(SslVersion::TLS1_3) {
+        return decline("not TLS 1.3");
+    }
+    let Some(suite) = ssl.current_cipher().and_then(|c| Suite::from_id(c.protocol_id())) else {
+        return decline("suite has no kernel layout");
+    };
     // ChaCha20 has no driver here; its key cannot become a socket option.
     if !matches!(suite, Suite::Aes128Gcm | Suite::Aes256Gcm) {
-        return None;
+        return decline("not AES-GCM");
     }
     let state = record_state(ssl, false);
     if ssl.pending() > 0 || state.buffered || state.closed {
-        return None;
+        return decline("the handshake left bytes buffered or the peer closed");
     }
     let (tx, rx) = {
         let logged = lock(slot);
-        (logged.client.clone()?, logged.server.clone()?)
+        (logged.client.clone(), logged.server.clone())
+    };
+    let (Some(tx), Some(rx)) = (tx, rx) else {
+        return decline("no traffic secrets were logged");
     };
     Some(crate::ktls::Setup {
         suite,
