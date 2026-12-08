@@ -17,6 +17,15 @@
 //! are handled here. A `KeyUpdate` the peer asks us to answer goes out as a handshake
 //! record through `TLS_SET_RECORD_TYPE`, and only then are our sending keys replaced, as
 //! RFC 8446 4.6.3 orders.
+//!
+//! Two suites exist here and only one of them is reachable: AES-GCM. This kernel has no
+//! `chacha20poly1305` AEAD (its `/proc/crypto` carries the raw `chacha20` that wireguard
+//! uses and nothing that composes it with poly1305), so a connection that lands on
+//! `TLS_CHACHA20_POLY1305_SHA256` keeps its records in user space and says why at debug.
+//! Which suite a connection lands on is not ours to choose: rustls offers AES first, while
+//! a BoringSSL hello offers whatever BoringSSL prefers, and on a CPU without the `aes`
+//! feature that is ChaCha20. Any server that then applies its own preference — a CDN
+//! terminating a ws node, for one — picks ChaCha20 and the socket stays ours.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -570,28 +579,6 @@ fn splicable() -> bool {
                 )
             })
             .unwrap_or(true)
-    })
-}
-
-/// Whether a fingerprint hello leaves TLS_CHACHA20_POLY1305_SHA256 out.
-///
-/// A server picks the suite it prefers, and Go's TLS stack prefers ChaCha20 whenever its own
-/// CPU has no AES acceleration — which is the common case on a cheap vps. This kernel has no
-/// chacha20poly1305 AEAD (only the raw chacha20 the wireguard code uses), so such a connection
-/// keeps its records in user space and gives up the SEC engine with them. Leaving the suite
-/// out of the hello makes the server settle on AES-128-GCM, which the kernel does have, and
-/// costs exactly one entry in the fingerprint. `CONCORD_KTLS_AES_ONLY=1` asks for that trade.
-pub(crate) fn aes_only() -> bool {
-    static AES_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AES_ONLY.get_or_init(|| {
-        std::env::var("CONCORD_KTLS_AES_ONLY")
-            .map(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "on" | "true" | "yes"
-                )
-            })
-            .unwrap_or(false)
     })
 }
 

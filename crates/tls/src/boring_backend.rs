@@ -208,14 +208,13 @@ impl BoringConnector {
         builder.set_grease_enabled(spec.grease);
         builder.set_permute_extensions(spec.permute_extensions);
 
-        // A server that prefers ChaCha20 would choose it, and this kernel cannot carry those
-        // records; asking for it to be left out is the only lever the client has.
-        let aes_only = crate::ktls::enabled() && crate::ktls::aes_only();
+        // TLS 1.2 and below only: BoringSSL keeps its own TLS 1.3 suite list, which no API
+        // here can reorder or trim. A hello that reaches a server preferring ChaCha20 therefore
+        // stays on ChaCha20, and this kernel cannot carry those records.
         let ciphers = joined(
             spec.cipher_suites
                 .iter()
                 .filter(|id| **id != GREASE)
-                .filter(|id| !(aes_only && **id == crate::tls13::schedule::TLS_CHACHA20_POLY1305_SHA256))
                 .map(|id| cipher_name(*id)),
         );
         builder
@@ -546,30 +545,36 @@ fn detach(stream: &mut BoringStream) -> RecordIo<BoxStream> {
 /// under AES-GCM, with the socket quiet and no bytes BoringSSL has yet to hand out. The
 /// secrets are copies, so BoringSSL's own record layer still gets them if the kernel says no.
 fn kernel_setup(ssl: &SslRef, slot: &LogSlot) -> Option<crate::ktls::Setup> {
-    fn decline(why: &str) -> Option<crate::ktls::Setup> {
+    fn decline(why: std::fmt::Arguments<'_>) -> Option<crate::ktls::Setup> {
         tracing::debug!("[ktls] the fingerprint handshake keeps its records: {why}");
         None
     }
     if ssl.version2() != Some(SslVersion::TLS1_3) {
-        return decline("not TLS 1.3");
+        return decline(format_args!("not TLS 1.3 but {:?}", ssl.version2()));
     }
-    let Some(suite) = ssl.current_cipher().and_then(|c| Suite::from_id(c.protocol_id())) else {
-        return decline("suite has no kernel layout");
+    let id = ssl.current_cipher().map(|cipher| cipher.protocol_id());
+    let Some(suite) = id.and_then(Suite::from_id) else {
+        return decline(format_args!("suite has no kernel layout: cipher {id:?}"));
     };
     // ChaCha20 has no driver here; its key cannot become a socket option.
     if !matches!(suite, Suite::Aes128Gcm | Suite::Aes256Gcm) {
-        return decline("not AES-GCM");
+        return decline(format_args!("not AES-GCM but cipher {id:?}"));
     }
     let state = record_state(ssl, false);
     if ssl.pending() > 0 || state.buffered || state.closed {
-        return decline("the handshake left bytes buffered or the peer closed");
+        return decline(format_args!(
+            "the handshake left bytes buffered or the peer closed: pending={} buffered={} closed={}",
+            ssl.pending(),
+            state.buffered,
+            state.closed
+        ));
     }
     let (tx, rx) = {
         let logged = lock(slot);
         (logged.client.clone(), logged.server.clone())
     };
     let (Some(tx), Some(rx)) = (tx, rx) else {
-        return decline("no traffic secrets were logged");
+        return decline(format_args!("no traffic secrets were logged"));
     };
     Some(crate::ktls::Setup {
         suite,
