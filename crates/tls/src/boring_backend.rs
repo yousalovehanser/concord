@@ -208,10 +208,14 @@ impl BoringConnector {
         builder.set_grease_enabled(spec.grease);
         builder.set_permute_extensions(spec.permute_extensions);
 
+        // A server that prefers ChaCha20 would choose it, and this kernel cannot carry those
+        // records; asking for it to be left out is the only lever the client has.
+        let aes_only = crate::ktls::enabled() && crate::ktls::aes_only();
         let ciphers = joined(
             spec.cipher_suites
                 .iter()
                 .filter(|id| **id != GREASE)
+                .filter(|id| !(aes_only && **id == crate::tls13::schedule::TLS_CHACHA20_POLY1305_SHA256))
                 .map(|id| cipher_name(*id)),
         );
         builder
