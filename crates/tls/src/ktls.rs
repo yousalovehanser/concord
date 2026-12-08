@@ -507,6 +507,24 @@ impl AsyncWrite for Ktls {
     }
 }
 
+/// Whether a kernel connection offers its socket to `relay` for splice. Splice skips this
+/// module's read path, and a control record that arrives mid-stream would then be decrypted
+/// by the kernel with no one to read its type, so `CONCORD_KTLS_SPLICE=0` keeps every record
+/// on the recvmsg path.
+fn splicable() -> bool {
+    static SPLICABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLICABLE.get_or_init(|| {
+        std::env::var("CONCORD_KTLS_SPLICE")
+            .map(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+            .unwrap_or(true)
+    })
+}
+
 impl Stream for Ktls {
     concord_common::stream_policy!(
         own: tcp;
@@ -516,7 +534,7 @@ impl Stream for Ktls {
     /// The socket is bare TCP with the kernel doing the records, which is exactly what
     /// `relay` splices between: plaintext in and out, ciphertext on the wire, no copy.
     fn tcp(&self) -> Option<&TcpStream> {
-        Some(&self.tcp)
+        splicable().then_some(&self.tcp)
     }
 }
 
