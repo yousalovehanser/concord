@@ -22,7 +22,7 @@ on:
     branches: ["feat/**"]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -76,6 +76,25 @@ jobs:
             src/target/release/libstdc++.so.6
             src/target/release/libgcc_s.so.1
           if-no-files-found: error
+
+      # 产物也要能拿回来：artifact 下载要登录，这里把二进制推进一个滚动分支，
+      # 谁有仓库读权限就能 `git fetch origin artifact` 拿到，不必点网页。
+      - name: Publish binary to the artifact branch
+        if: github.event_name == 'push'
+        run: |
+          set -eu
+          WORK=$(mktemp -d)
+          cp src/target/release/concord "$WORK"/
+          cd "$WORK"
+          git init -q
+          git checkout -q -b artifact
+          git add concord
+          git -c user.name=concord-ci -c user.email=ci@localhost \
+            commit -q -m "${{ github.event.inputs.ref || github.ref_name }} ${{ github.sha }}"
+          git push -q -f \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            artifact
+          echo "artifact branch now carries ${{ github.sha }}"
 
 # ---------------------------------------------------------------------------
 # 备选：当 ubuntu-24.04-arm 不可用（例如私有仓库没有 arm 额度），

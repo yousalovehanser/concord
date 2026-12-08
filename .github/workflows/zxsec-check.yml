@@ -2,8 +2,12 @@ name: zxsec-check
 
 # Fast type-check lane: x86 runners start immediately, so a compile error costs minutes
 # instead of a 14-minute arm64 build. Produces no artifact.
+#
+# feat/** 也走这里：特性分支每推一次先拿到一个编译结论，再等 arm64 产物。
 on:
   workflow_dispatch:
+  push:
+    branches: ["feat/**"]
 
 jobs:
   check:
