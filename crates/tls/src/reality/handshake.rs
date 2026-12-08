@@ -74,6 +74,9 @@ struct HandshakeCore {
 enum ClientAuth {
     Reality(RealityOptions),
     Jls(Arc<crate::JlsAuth>),
+    /// No pre-shared authentication at all: the certificate chain decides, and the hello
+    /// is only there to look like the browser the node asked for.
+    Plain,
 }
 
 pub(crate) struct RealityClient {
@@ -390,6 +393,9 @@ impl HandshakeCore {
                     ClientAuthOutcome::RealityFallback
                 }
                 ClientHelloAuth::Decoy => ClientAuthOutcome::Authenticated,
+                // Same rule as a decoy: no pre-shared check, so the chain and the
+                // CertificateVerify signature below are the whole authentication.
+                ClientHelloAuth::Plain => ClientAuthOutcome::Authenticated,
             };
         self.verify_fallback_chain(flight, name)?;
         Ok(on_chain)
@@ -505,6 +511,40 @@ impl RealityClient {
         })
     }
 
+    /// Builds a client for a plain TLS connection that keeps the browser hello.
+    ///
+    /// `CONCORD_TLS13_HELLO=1` picks this over BoringSSL. The reason is the TLS 1.3 suite
+    /// order: this crate writes the preset's list (AES-128, AES-256, ChaCha20) verbatim,
+    /// while BoringSSL reorders its own list and, on a CPU without the `aes` feature, leads
+    /// with ChaCha20 - which no kernel driver here can take. `options.client_fingerprint`
+    /// must name a preset with a TLS 1.3 hello; the caller only builds this for a node that
+    /// asked for a fingerprint.
+    pub(crate) fn plain(options: &TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
+        let profile = options
+            .client_fingerprint
+            .filter(|fp| *fp != ClientFingerprint::None)
+            .map(ClientFingerprint::resolve_random)
+            .and_then(|fp| fp.spec())
+            .ok_or_else(|| TlsError::Config("own hello: no fingerprint to follow".into()))?;
+        let spec = Tls13Fingerprint::new(profile).ok_or_else(|| {
+            TlsError::Config(format!(
+                "own hello: fingerprint {} has no TLS 1.3 hello",
+                profile.name
+            ))
+        })?;
+        let policy = Arc::new(CertPolicy::new(options, trust)?);
+        let browser = browser_for(profile, &options.tasks);
+        Ok(Self {
+            auth: ClientAuth::Plain,
+            core: HandshakeCore {
+                spec,
+                alpn: options.alpn.clone(),
+                policy,
+            },
+            browser,
+        })
+    }
+
     /// Builds a ClientHello bound to this client's context, authentication mode, and `name`.
     pub(crate) fn hello<'a>(
         &'a self,
@@ -516,6 +556,14 @@ impl RealityClient {
                 .core
                 .build_hello(name, HelloMode::Reality { options, unix }),
             ClientAuth::Jls(auth) => self.core.build_hello(name, HelloMode::Jls { auth }),
+            // The hybrid share is what the preset itself offers, so the hello keeps the
+            // same key shares a browser would send.
+            ClientAuth::Plain => self.core.build_hello(
+                name,
+                HelloMode::Plain {
+                    hybrid: HybridShare::Enabled,
+                },
+            ),
         }
     }
 
@@ -532,6 +580,8 @@ impl RealityClient {
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "JLS: handshake timed out"))?
                 .map_err(|err| relabel(err, "JLS")),
             ClientAuth::Reality(_) => run.await,
+            // The chain decides; nothing else can rescue a wrong certificate here.
+            ClientAuth::Plain => run.await,
         }
     }
 

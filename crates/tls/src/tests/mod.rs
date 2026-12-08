@@ -8,6 +8,7 @@ mod ech_server_records;
 mod hello;
 mod interop;
 mod jls;
+mod plain_hello;
 mod jls_probe;
 mod ktls;
 mod policy;

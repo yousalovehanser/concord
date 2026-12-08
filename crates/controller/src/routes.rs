@@ -784,6 +784,7 @@ fn zxsec_payload() -> Value {
             // did with them. `records` is `/proc/net/tls_stat`, so it counts the whole
             // box, not this process: anything else speaking TLS shows up here too.
             "ktls_enabled": concord_tls::ktls_enabled(),
+            "own_hello": concord_tls::tls13_own_hello(),
             "kernel_connections": ktls.connections,
             "records": { "tx": ktls.tx_sw + ktls.tx_device, "rx": ktls.rx_sw + ktls.rx_device },
             "decrypt_errors": ktls.decrypt_error,

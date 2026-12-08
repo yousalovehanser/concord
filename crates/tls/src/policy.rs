@@ -52,6 +52,33 @@ pub(crate) fn chacha_first() -> bool {
     })
 }
 
+/// `CONCORD_TLS13_HELLO=1` sends the browser fingerprint from this crate's own TLS 1.3
+/// stack instead of BoringSSL.
+///
+/// The two hellos differ in exactly one place that matters on this SoC: the order of the
+/// TLS 1.3 suites. A browser preset lists AES-128-GCM, AES-256-GCM, ChaCha20 in that
+/// order, but BoringSSL reorders its own default list by `EVP_has_aes_hardware()`, and a
+/// Cortex-A53 without the `aes` feature answers false - so the hello it sends leads with
+/// ChaCha20, a server that follows the client's order picks ChaCha20, and the kernel
+/// cannot take records it has no AEAD for. Our own hello writes the preset's list
+/// verbatim, so the server picks AES-GCM and the socket can go to the kernel with SEC
+/// behind it. Everything else about the hello (extension set, GREASE, permutation, key
+/// shares, ALPS, certificate compression) is the same code REALITY already sends to real
+/// servers.
+pub(crate) fn own_hello() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CONCORD_TLS13_HELLO")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn prefer_chacha(mut provider: rustls::crypto::CryptoProvider) -> rustls::crypto::CryptoProvider {
     if chacha_first() {
         // Stable sort: ChaCha20 to the front, every other suite keeps its order.

@@ -42,6 +42,9 @@ pub(crate) enum ClientHelloAuth {
     Reality { auth_key: [u8; AUTH_KEY_LEN] },
     Jls { auth: Arc<crate::JlsAuth> },
     Decoy,
+    /// A plain TLS connection: the hello carries the browser preset, and the server is
+    /// authenticated by its certificate chain like any other TLS client.
+    Plain,
 }
 
 pub(super) enum HelloMode<'a> {
@@ -55,6 +58,9 @@ pub(super) enum HelloMode<'a> {
     Decoy {
         hybrid: HybridShare,
         sealer: SessionIdSealer<'a>,
+    },
+    Plain {
+        hybrid: HybridShare,
     },
 }
 
@@ -87,6 +93,9 @@ impl HandshakeCore {
             ),
             HelloMode::Jls { .. } => (HybridShare::Enabled, HelloAlpn::Jls(&self.alpn)),
             HelloMode::Decoy { hybrid, .. } => (*hybrid, HelloAlpn::Standard(&self.alpn)),
+            // A plain connection has no fingerprint-preset ALPN to honour: it offers what
+            // the caller asked for, exactly as the BoringSSL path does for the same node.
+            HelloMode::Plain { hybrid } => (*hybrid, HelloAlpn::Plain(&self.alpn)),
         };
 
         let x25519 =
@@ -139,6 +148,7 @@ impl HandshakeCore {
                 },
             ),
             HelloMode::Decoy { sealer, .. } => (sealer(&message)?, ClientHelloAuth::Decoy),
+            HelloMode::Plain { .. } => (rand::random(), ClientHelloAuth::Plain),
         };
         write_session_id(&mut message, &session_id)?;
         if let ClientHelloAuth::Jls { auth } = &auth {
@@ -179,7 +189,7 @@ impl<'a> Hello<'a> {
     pub(crate) fn reality_auth_key(&self) -> Option<[u8; AUTH_KEY_LEN]> {
         match self.auth {
             ClientHelloAuth::Reality { auth_key } => Some(auth_key),
-            ClientHelloAuth::Jls { .. } | ClientHelloAuth::Decoy => None,
+            ClientHelloAuth::Jls { .. } | ClientHelloAuth::Decoy | ClientHelloAuth::Plain => None,
         }
     }
 

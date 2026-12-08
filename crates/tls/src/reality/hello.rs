@@ -27,13 +27,19 @@ pub(crate) enum HelloAlpn<'a> {
     /// JLS: emit explicit ALPN list verbatim (including empty to omit ALPN), and emit ALPS only
     /// when `"h2"` is in the offered list.
     Jls(&'a [String]),
+    /// Plain TLS with a browser preset: the same ALPN rule the BoringSSL path uses for the
+    /// same node (explicit list, else the preset's), and no ALPS - BoringSSL sends none,
+    /// and the caller here speaks HTTP/1.1 even when h2 is in the preset.
+    Plain(&'a [String]),
 }
 
 impl HelloAlpn<'_> {
     fn resolve(self, spec: &FingerprintSpec) -> Vec<String> {
         match self {
-            Self::Standard(alpn) if !alpn.is_empty() => alpn.to_vec(),
-            Self::Standard(_) => spec.alpn.iter().map(|proto| (*proto).to_owned()).collect(),
+            Self::Standard(alpn) | Self::Plain(alpn) if !alpn.is_empty() => alpn.to_vec(),
+            Self::Standard(_) | Self::Plain(_) => {
+                spec.alpn.iter().map(|proto| (*proto).to_owned()).collect()
+            }
             Self::Jls(alpn) => alpn.to_vec(),
         }
     }
@@ -42,6 +48,7 @@ impl HelloAlpn<'_> {
         match self {
             Self::Standard(_) => true,
             Self::Jls(_) => protocols.iter().any(|proto| proto == "h2"),
+            Self::Plain(_) => false,
         }
     }
 }

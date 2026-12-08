@@ -44,6 +44,9 @@ pub enum Backend {
     Boring,
     Reality,
     Jls,
+    /// A plain TLS connection carrying this crate's own browser hello, chosen with
+    /// `CONCORD_TLS13_HELLO=1` so the TLS 1.3 suite order stays the preset's.
+    Own,
 }
 
 enum Engine {
@@ -51,6 +54,7 @@ enum Engine {
     Boring(BoringConnector),
     Reality(RealityClient),
     Jls(RealityClient),
+    Own(RealityClient),
 }
 
 /// Built once per node; `connect` is the only per-connection work.
@@ -200,6 +204,21 @@ impl TlsConnector {
                     alpn = spec.alpn.iter().map(|proto| (*proto).to_owned()).collect();
                 }
             } else {
+                // Our own hello writes the preset's TLS 1.3 suite list verbatim, so a
+                // server that follows the client's order picks AES-GCM and the record
+                // layer can go to the kernel. BoringSSL reorders that list by
+                // `EVP_has_aes_hardware()`, which is false on this SoC, so the same node
+                // under `boring` lands on ChaCha20 and stays in user space.
+                if crate::policy::own_hello() {
+                    let client = RealityClient::plain(&options, trust)?;
+                    return Ok(Self {
+                        server_name,
+                        engine: Engine::Own(client),
+                        fingerprint: Some(used),
+                        ech: None,
+                        retry,
+                    });
+                }
                 let connector = BoringConnector::new(
                     spec,
                     policy,
@@ -267,6 +286,7 @@ impl TlsConnector {
             Engine::Boring(_) => Backend::Boring,
             Engine::Reality(_) => Backend::Reality,
             Engine::Jls(_) => Backend::Jls,
+            Engine::Own(_) => Backend::Own,
         }
     }
 
@@ -450,9 +470,12 @@ impl TlsConnector {
             )),
             Engine::Boring(connector) if aligned => connector.connect(name, io, kernel).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io, kernel).await?,
-            // REALITY and JLS run their own TLS 1.3 stack, so the connection they hand back
-            // is already whichever record layer this kernel allows.
-            Engine::Reality(client) | Engine::Jls(client) => client.connect(io, &name, kernel).await?,
+            // REALITY, JLS and the plain own-hello path run their own TLS 1.3 stack, so
+            // the connection they hand back is already whichever record layer this kernel
+            // allows.
+            Engine::Reality(client) | Engine::Jls(client) | Engine::Own(client) => {
+                client.connect(io, &name, kernel).await?
+            }
         };
         if !aligned {
             conn.set_unaligned();

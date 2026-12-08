@@ -39,6 +39,7 @@ pub use ktls::{Counters as KtlsCounters, counters as ktls_counters, enabled as k
 pub use jls::JlsAuth;
 pub use options::{REALITY_SHORT_ID_LEN, RealityOptions, TlsOptions};
 pub use policy::CertPolicy;
+pub use policy::own_hello as tls13_own_hello;
 pub use reality::SessionIdSealer;
 pub use record::{TlsRead, TlsWrite};
 pub use record_io::RecordIo;
