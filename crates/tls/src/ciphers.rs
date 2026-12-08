@@ -137,10 +137,7 @@ impl MessageEncrypter for Tls13Cipher {
         let [hi, lo] = record_len(total)?;
         let aad = [u8::from(ContentType::ApplicationData), 3, 3, hi, lo];
         let nonce = nonce(&self.iv, seq);
-        let nonce_bytes: [u8; NONCE_LEN] = nonce
-            .as_ref()
-            .try_into()
-            .map_err(|_| rustls::Error::EncryptError)?;
+        let nonce_bytes: [u8; NONCE_LEN] = *nonce.as_ref();
         let tag = match self.sec.as_mut() {
             Some(sec) => {
                 let mut tag = [0u8; TAG_LEN];
@@ -179,10 +176,7 @@ impl MessageDecrypter for Tls13Cipher {
         let [major, minor] = u16::from(msg.version).to_be_bytes();
         let aad = [u8::from(msg.typ), major, minor, hi, lo];
         let nonce = nonce(&self.iv, seq);
-        let nonce_bytes: [u8; NONCE_LEN] = nonce
-            .as_ref()
-            .try_into()
-            .map_err(|_| rustls::Error::DecryptError)?;
+        let nonce_bytes: [u8; NONCE_LEN] = *nonce.as_ref();
         match self.sec.as_mut() {
             Some(sec) => {
                 if msg.payload.len() < TAG_LEN {
