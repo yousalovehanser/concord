@@ -92,13 +92,13 @@ impl PacketKey for SecPacketKey {
                         // Encryption has no packet-level excuse: the device was handed the
                         // exact bytes the software AEAD takes, so a refusal means the
                         // accelerator (or the shim feeding it) is wrong for this key.
-                        let faulted = faulted(&error);
-                        if faulted {
+                        let device_fault = faulted(&error);
+                        if device_fault {
                             *guard = None;
                         }
                         note_once(&format!(
                             "[zxsec] SEC refused to encrypt a QUIC packet, {}: {error}",
-                            if faulted {
+                            if device_fault {
                                 "hardware disabled for this key"
                             } else {
                                 "this packet only"
