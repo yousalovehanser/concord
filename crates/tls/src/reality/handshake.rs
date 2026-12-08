@@ -523,8 +523,9 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
+        kernel: bool,
     ) -> io::Result<TlsConn> {
-        let run = self.connect_tls13(io, name);
+        let run = self.connect_tls13(io, name, kernel);
         match &self.auth {
             ClientAuth::Jls(_) => tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
                 .await
@@ -538,6 +539,7 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
+        kernel: bool,
     ) -> io::Result<TlsConn> {
         let hello = self.hello(name, self.core.policy.now().as_secs())?;
         let Handshake {
@@ -555,7 +557,7 @@ impl RealityClient {
         let (client_secret, server_secret) =
             application_secrets(hash, &secrets.master, &transcript);
         match outcome {
-            ClientAuthOutcome::Authenticated => {
+            ClientAuthOutcome::Authenticated if kernel => {
                 // The kernel takes the records when it can; otherwise the record stream
                 // below is built from the material it handed back, unchanged.
                 let setup = crate::ktls::Setup {
@@ -605,7 +607,7 @@ impl RealityClient {
                         self.browser.spawn(stream, sni);
                         Err(invalid_data("REALITY authentication failed"))
                     }
-                    ClientAuthOutcome::Authenticated => unreachable!("handled above"),
+                    ClientAuthOutcome::Authenticated => Ok(TlsConn::Tls13(Box::new(stream))),
                 }
             }
         }

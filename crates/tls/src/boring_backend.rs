@@ -300,13 +300,14 @@ impl BoringConnector {
         &self,
         name: ServerName<'static>,
         io: BoxStream,
+        kernel: bool,
     ) -> io::Result<TlsConn> {
         let slot = LogSlot::default();
         let mut stream = self
             .handshake(name, RecordIo::new(io), Some(slot.clone()))
             .await?;
         stream.flush().await?;
-        if let Some(setup) = kernel_setup(stream.ssl(), &slot) {
+        if let Some(setup) = kernel.then(|| kernel_setup(stream.ssl(), &slot)).flatten() {
             // The secrets were only copied, so a refusal below still has them in the slot.
             match crate::ktls::adopt(detach(&mut stream), setup)? {
                 crate::ktls::Takeover::Kernel(conn) => return Ok(conn),
@@ -345,13 +346,14 @@ impl BoringConnector {
         &self,
         name: ServerName<'static>,
         io: BoxStream,
+        kernel: bool,
     ) -> io::Result<TlsConn> {
         let slot = LogSlot::default();
         let mut stream = self
             .handshake(name, RecordIo::new(io), Some(slot.clone()))
             .await?;
         stream.flush().await?;
-        if let Some(setup) = kernel_setup(stream.ssl(), &slot) {
+        if let Some(setup) = kernel.then(|| kernel_setup(stream.ssl(), &slot)).flatten() {
             match crate::ktls::adopt(detach(&mut stream), setup)? {
                 crate::ktls::Takeover::Kernel(conn) => return Ok(conn),
                 // Refused before the kernel touched anything: BoringSSL keeps the records

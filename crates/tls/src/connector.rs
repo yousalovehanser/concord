@@ -23,6 +23,9 @@ enum Reads {
     Aligned,
     Buffered,
     Whole,
+    /// The caller works on the record layer itself, the way XTLS Vision pads records, so
+    /// the kernel must not take the socket: there would be no records left to pad.
+    Records,
 }
 
 /// Connectors are built per node, and a profile can give thousands of nodes the same value.
@@ -313,6 +316,21 @@ impl TlsConnector {
         self.dialing_as(dial, sni_fallback, Reads::Aligned).await
     }
 
+    /// Like `connect_dialing`, for a caller that needs the records themselves: XTLS Vision
+    /// writes padding into TLS records, which a kernel connection does not have, so kTLS
+    /// stays out of the way and the userspace record layer is built as it always was.
+    pub async fn connect_dialing_records<D, F>(
+        &self,
+        dial: D,
+        sni_fallback: &str,
+    ) -> io::Result<TlsConn>
+    where
+        D: FnMut() -> F,
+        F: Future<Output = io::Result<BoxStream>>,
+    {
+        self.dialing_as(dial, sni_fallback, Reads::Records).await
+    }
+
     /// Like `connect_dialing`, with rustls on the native record engine from the start: for a
     /// caller that keeps the connection as its data path, whole like an HTTP/2 client or split,
     /// where each half then owns its direction's records and what was read ahead.
@@ -415,11 +433,13 @@ impl TlsConnector {
         name: ServerName<'static>,
         reads: Reads,
     ) -> io::Result<TlsConn> {
-        let aligned = reads == Reads::Aligned;
+        let aligned = matches!(reads, Reads::Aligned | Reads::Records);
+        // A caller that works on the records keeps them: the kernel only ever replaces them.
+        let kernel = reads != Reads::Records;
         let mut conn = match &self.engine {
             // kTLS covers buffered callers too: the handshake is the same and the kernel
             // takes the socket either way, so a proxy stack's TLS is not left out.
-            Engine::Rustls(config) if crate::ktls::enabled() => {
+            Engine::Rustls(config) if kernel && crate::ktls::enabled() => {
                 rustls_backend::connect_kernel(config, name, io, aligned).await?
             }
             Engine::Rustls(config) if reads != Reads::Buffered => TlsConn::Record(Box::new(
@@ -428,11 +448,11 @@ impl TlsConnector {
             Engine::Rustls(config) => TlsConn::Buffered(crate::buffered::BufferedTls::rustls(
                 rustls_backend::connect_buffered(config, name, io).await?,
             )),
-            Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
-            Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
+            Engine::Boring(connector) if aligned => connector.connect(name, io, kernel).await?,
+            Engine::Boring(connector) => connector.connect_buffered(name, io, kernel).await?,
             // REALITY and JLS run their own TLS 1.3 stack, so the connection they hand back
             // is already whichever record layer this kernel allows.
-            Engine::Reality(client) | Engine::Jls(client) => client.connect(io, &name).await?,
+            Engine::Reality(client) | Engine::Jls(client) => client.connect(io, &name, kernel).await?,
         };
         if !aligned {
             conn.set_unaligned();

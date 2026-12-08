@@ -247,7 +247,8 @@ impl Link {
         resolve_server(cx, &self.server, self.egress.version()).await
     }
 
-    /// Vision needs the concrete TLS connection, so no transport layer may sit on it.
+    /// Vision needs the concrete TLS connection, so no transport layer may sit on it, and it
+    /// pads the records themselves, so the kernel must leave this one in userspace.
     pub(crate) async fn open_tls(&self, cx: &DialCx<'_>) -> io::Result<TlsConn> {
         let tls = self
             .tls
@@ -255,7 +256,12 @@ impl Link {
             .ok_or_else(|| io::Error::other("this node has no TLS"))?;
         let scope = DialScope::from_cx(cx);
         let secured = scope
-            .scoped(tls.connect_dialing(|| self.egress.dial(cx, &self.server), &self.sni_fallback))
+            .scoped(
+                tls.connect_dialing_records(
+                    || self.egress.dial(cx, &self.server),
+                    &self.sni_fallback,
+                ),
+            )
             .await?;
         cx.mark(ConnStep::Tls);
         Ok(secured)
