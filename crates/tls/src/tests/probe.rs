@@ -146,7 +146,7 @@ async fn connect(fp: Option<ClientFingerprint>, leaf: &Leaf, ca: &Ca, tap: Tap) 
 
 async fn read_raw_rest(conn: &mut TlsConn) -> Vec<u8> {
     let mut rest = Vec::new();
-    conn.raw_mut().read_to_end(&mut rest).await.unwrap();
+    conn.raw_mut().unwrap().read_to_end(&mut rest).await.unwrap();
     rest
 }
 
@@ -244,8 +244,12 @@ async fn raw_writes_reach_the_wire_unchanged() {
         conn.write_all(b"inside").await.unwrap();
         conn.flush().await.unwrap();
         let before = lock(&written).len();
-        conn.raw_mut().write_all(b"not a record").await.unwrap();
-        conn.raw_mut().flush().await.unwrap();
+        conn.raw_mut()
+            .unwrap()
+            .write_all(b"not a record")
+            .await
+            .unwrap();
+        conn.raw_mut().unwrap().flush().await.unwrap();
         let wire = lock(&written).clone();
         assert!(before > 0 && wire.len() == before + 12, "{fp:?}");
         assert_eq!(&wire[before..], b"not a record");

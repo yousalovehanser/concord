@@ -417,6 +417,9 @@ impl TlsConnector {
     ) -> io::Result<TlsConn> {
         let aligned = reads == Reads::Aligned;
         let mut conn = match &self.engine {
+            Engine::Rustls(config) if reads != Reads::Buffered && crate::ktls::enabled() => {
+                rustls_backend::connect_kernel(config, name, io, aligned).await?
+            }
             Engine::Rustls(config) if reads != Reads::Buffered => TlsConn::Record(Box::new(
                 rustls_backend::connect(config, name, io, aligned).await?,
             )),

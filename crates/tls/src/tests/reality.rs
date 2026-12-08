@@ -288,7 +288,7 @@ async fn leaving_the_record_layer_between_records_keeps_every_byte() {
 
     conn.shutdown().await.unwrap();
     let mut raw = Vec::new();
-    conn.raw_mut().read_to_end(&mut raw).await.unwrap();
+    conn.raw_mut().unwrap().read_to_end(&mut raw).await.unwrap();
     let mut lens = Vec::new();
     let mut at = 0;
     while at + 5 <= raw.len() {

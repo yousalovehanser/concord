@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::boring_backend::{self, BoringStream};
 use crate::buffered::{BufferedTls, failed_split, split_event};
+use crate::ktls::Ktls;
 use crate::record::{RecordStream, TlsRead, TlsWrite};
 use crate::tls13::stream::Tls13Stream;
 
@@ -19,6 +20,9 @@ pub enum TlsConn {
     /// BoringSSL with a CBC suite, which only BoringSSL's record layer serves.
     Boring(Box<BoringStream>),
     Tls13(Box<Tls13Stream>),
+    /// The kernel's TLS ULP past the handshake: no record layer here at all, so the
+    /// record-boundary handovers below have nothing to offer.
+    Kernel(Box<Ktls>),
 }
 
 impl TlsConn {
@@ -30,7 +34,7 @@ impl TlsConn {
             TlsConn::Buffered(stream) => stream.io_mut().set_unaligned(),
             TlsConn::Record(stream) => stream.set_unaligned(),
             TlsConn::Tls13(stream) => stream.set_unaligned(),
-            TlsConn::Boring(_) => {}
+            TlsConn::Boring(_) | TlsConn::Kernel(_) => {}
         }
     }
 
@@ -50,6 +54,7 @@ impl TlsConn {
             TlsConn::Record(stream) => stream.alpn(),
             TlsConn::Boring(stream) => stream.ssl().selected_alpn_protocol(),
             TlsConn::Tls13(stream) => stream.negotiated_alpn(),
+            TlsConn::Kernel(stream) => stream.alpn(),
         }
     }
 
@@ -61,15 +66,19 @@ impl TlsConn {
                 stream.ssl().version2() == Some(boring::ssl::SslVersion::TLS1_3)
             }
             TlsConn::Tls13(_) => true,
+            TlsConn::Kernel(stream) => stream.is_tls13(),
         }
     }
 
-    pub fn raw_mut(&mut self) -> &mut BoxStream {
+    /// The transport under the records, for a caller that means to take it over at a record
+    /// boundary. `None` once the kernel owns the records: there is no boundary to be at.
+    pub fn raw_mut(&mut self) -> Option<&mut BoxStream> {
         match self {
-            TlsConn::Buffered(stream) => stream.io_mut().get_mut(),
-            TlsConn::Record(stream) => stream.raw_mut(),
-            TlsConn::Boring(stream) => stream.get_mut().get_mut(),
-            TlsConn::Tls13(stream) => stream.raw_mut(),
+            TlsConn::Buffered(stream) => Some(stream.io_mut().get_mut()),
+            TlsConn::Record(stream) => Some(stream.raw_mut()),
+            TlsConn::Boring(stream) => Some(stream.get_mut().get_mut()),
+            TlsConn::Tls13(stream) => Some(stream.raw_mut()),
+            TlsConn::Kernel(_) => None,
         }
     }
 
@@ -79,6 +88,7 @@ impl TlsConn {
             TlsConn::Record(stream) => stream.at_record_boundary(),
             TlsConn::Boring(stream) => stream.get_ref().at_record_boundary(),
             TlsConn::Tls13(stream) => stream.at_record_boundary(),
+            TlsConn::Kernel(_) => false,
         }
     }
 
@@ -88,6 +98,7 @@ impl TlsConn {
             TlsConn::Record(stream) => stream.has_pending_plaintext(),
             TlsConn::Boring(stream) => boring_backend::pending_plaintext(stream) > 0,
             TlsConn::Tls13(stream) => stream.has_pending_plaintext(),
+            TlsConn::Kernel(_) => false,
         }
     }
 
@@ -97,6 +108,7 @@ impl TlsConn {
             TlsConn::Record(stream) => stream.drain_plaintext(out),
             TlsConn::Boring(stream) => boring_backend::drain_plaintext(stream, out),
             TlsConn::Tls13(stream) => stream.drain_plaintext(out),
+            TlsConn::Kernel(_) => {}
         }
     }
 }
@@ -108,6 +120,7 @@ macro_rules! delegate {
             TlsConn::Record(stream) => Pin::new(&mut **stream).$method($($arg),*),
             TlsConn::Boring(stream) => Pin::new(&mut **stream).$method($($arg),*),
             TlsConn::Tls13(stream) => Pin::new(&mut **stream).$method($($arg),*),
+            TlsConn::Kernel(stream) => Pin::new(&mut **stream).$method($($arg),*),
         }
     };
 }
@@ -159,6 +172,7 @@ impl Stream for TlsConn {
                 split_event("tls13", "native", "record-owner");
                 stream.into_split()
             }
+            TlsConn::Kernel(stream) => split_with_lock(*stream),
             other => {
                 split_event("boring", "fallback", "suite");
                 split_with_lock(other)

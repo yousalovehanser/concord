@@ -44,6 +44,13 @@ jobs:
             -e CARGO_TERM_COLOR=always \
             alpine:3.22 sh /src/.github/ci/build-in-alpine.sh
 
+      - name: kTLS tests (native aarch64, container shares the runner kernel)
+        # kTLS 是内核能力：有 tls ULP 就真跑双向收发，没有就用例自己跳过。
+        run: |
+          docker run --rm -v "$PWD/src:/src" -w /src \
+            -e CARGO_TERM_COLOR=always \
+            alpine:3.22 sh /src/.github/ci/ktls-test.sh
+
       - name: Inspect artifact
         run: |
           B=src/target/release/concord

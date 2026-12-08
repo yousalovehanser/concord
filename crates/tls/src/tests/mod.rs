@@ -9,6 +9,7 @@ mod hello;
 mod interop;
 mod jls;
 mod jls_probe;
+mod ktls;
 mod policy;
 mod probe;
 mod reality;

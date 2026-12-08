@@ -17,6 +17,7 @@ use rustls_pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime}
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::TlsError;
+use crate::conn::TlsConn;
 use crate::client_auth::ClientAuth;
 use crate::policy::{CertPolicy, provider, rustls_error};
 use crate::record::{Keys, RecordStream};
@@ -154,6 +155,30 @@ pub(crate) async fn connect(
         handover.leftover,
         handover.early,
     ))
+}
+
+/// [`connect`] for a caller that would rather the kernel kept the records: the handshake
+/// and the record fallback are the same, only the owner of the socket changes.
+pub(crate) async fn connect_kernel(
+    config: &Arc<ClientConfig>,
+    name: ServerName<'static>,
+    io: BoxStream,
+    aligned: bool,
+) -> io::Result<TlsConn> {
+    let mut io = if aligned {
+        RecordIo::new(io)
+    } else {
+        RecordIo::unaligned(io)
+    };
+    let conn = UnbufferedClientConnection::new(config.clone(), name).map_err(tls_error)?;
+    let Handover {
+        secrets,
+        kernel,
+        alpn,
+        leftover,
+        early,
+    } = handshake(conn, &mut io).await?;
+    crate::ktls::finish(io, secrets, kernel, alpn, leftover, early)
 }
 
 /// The server side of [`connect`]: a config that allows secret extraction, and records
