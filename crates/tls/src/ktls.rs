@@ -197,7 +197,7 @@ struct Schedule {
 
 /// A TLS connection whose records the kernel owns.
 pub struct Ktls {
-    tcp: Arc<TcpStream>,
+    tcp: TcpStream,
     /// Keeps a dialer's lifetime ticket alive for as long as the socket.
     _guard: Option<Arc<dyn Send + Sync>>,
     alpn: Option<Vec<u8>>,
@@ -226,7 +226,7 @@ impl Ktls {
         let tls13 = version == ProtocolVersion::TLSv1_3;
         CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         Ktls {
-            tcp: Arc::new(tcp),
+            tcp,
             _guard: guard,
             alpn,
             tls13,
@@ -481,14 +481,12 @@ impl AsyncWrite for Ktls {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut socket: &TcpStream = &this.tcp;
-        Pin::new(&mut socket).poll_write(cx, data)
+        Pin::new(&mut this.tcp).poll_write(cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut socket: &TcpStream = &this.tcp;
-        Pin::new(&mut socket).poll_flush(cx)
+        Pin::new(&mut this.tcp).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -505,8 +503,7 @@ impl AsyncWrite for Ktls {
                 tracing::debug!("[ktls] close_notify not sent: {err}");
             }
         }
-        let mut socket: &TcpStream = &this.tcp;
-        Pin::new(&mut socket).poll_shutdown(cx)
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
     }
 }
 
@@ -519,7 +516,7 @@ impl Stream for Ktls {
     /// The socket is bare TCP with the kernel doing the records, which is exactly what
     /// `relay` splices between: plaintext in and out, ciphertext on the wire, no copy.
     fn tcp(&self) -> Option<&TcpStream> {
-        Some(self.tcp.as_ref())
+        Some(&self.tcp)
     }
 }
 
