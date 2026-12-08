@@ -79,6 +79,78 @@ pub fn own_hello() -> bool {
     })
 }
 
+const TLS13_AES_128: u16 = 0x1301;
+const TLS13_AES_256: u16 = 0x1302;
+const TLS13_CHACHA20: u16 = 0x1303;
+
+/// `CONCORD_TLS13_CIPHERS` reorders the TLS 1.3 suites this crate's own hello offers.
+///
+/// Comma, colon or space separated, by name (`aes128`, `aes256`, `chacha20`) or by code
+/// point (`1301`, `1302`, `1303`); anything not named keeps its preset order after the
+/// named ones, and a name this build does not know is ignored with a warning rather than
+/// left to break a handshake. Unset is the preset order (AES-128, AES-256, ChaCha20), which
+/// is what a browser sends and what this SoC wants: AES-GCM can become kernel records, and
+/// ChaCha20 cannot.
+///
+/// This only affects the own hello (`CONCORD_TLS13_HELLO=1`). BoringSSL keeps its own order
+/// whatever is set here, and the rustls hello has `CONCORD_TLS13_CHACHA` for the one
+/// rearrangement that matters to it.
+pub(crate) fn cipher_order() -> Option<&'static [u16]> {
+    static ORDER: OnceLock<Option<Vec<u16>>> = OnceLock::new();
+    ORDER
+        .get_or_init(|| {
+            let raw = std::env::var("CONCORD_TLS13_CIPHERS").ok()?;
+            let mut order: Vec<u16> = Vec::new();
+            for token in raw.split([',', ':', ' ', ';']).filter(|t| !t.is_empty()) {
+                match suite_named(token) {
+                    Some(id) if !order.contains(&id) => order.push(id),
+                    Some(_) => {}
+                    None => tracing::warn!(
+                        "CONCORD_TLS13_CIPHERS: {token:?} is not a TLS 1.3 suite this build knows, ignored"
+                    ),
+                }
+            }
+            (!order.is_empty()).then_some(order)
+        })
+        .as_deref()
+}
+
+fn suite_named(token: &str) -> Option<u16> {
+    let name: String = token
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match name.as_str() {
+        "aes128" | "aes128gcm" | "tlsaes128gcmsha256" => Some(TLS13_AES_128),
+        "aes256" | "aes256gcm" | "tlsaes256gcmsha384" => Some(TLS13_AES_256),
+        "chacha" | "chacha20" | "chacha20poly1305" | "tlschacha20poly1305sha256" => {
+            Some(TLS13_CHACHA20)
+        }
+        _ => name
+            .parse::<u16>()
+            .ok()
+            .filter(|id| (TLS13_AES_128..=TLS13_CHACHA20).contains(id)),
+    }
+}
+
+fn suite_name(id: u16) -> &'static str {
+    match id {
+        TLS13_AES_128 => "aes128",
+        TLS13_AES_256 => "aes256",
+        TLS13_CHACHA20 => "chacha20",
+        _ => "other",
+    }
+}
+
+/// The override as names, for `/zxsec`: empty when the preset order is in use.
+pub fn cipher_order_names() -> Vec<&'static str> {
+    cipher_order()
+        .map(|ids| ids.iter().map(|id| suite_name(*id)).collect())
+        .unwrap_or_default()
+}
+
 fn prefer_chacha(mut provider: rustls::crypto::CryptoProvider) -> rustls::crypto::CryptoProvider {
     if chacha_first() {
         // Stable sort: ChaCha20 to the front, every other suite keeps its order.

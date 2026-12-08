@@ -107,6 +107,27 @@ fn put_u16_list(out: &mut Vec<u8>, values: &[u16], grease: u16) -> Result<(), Tl
     Ok(())
 }
 
+/// The suites to offer, in order: `CONCORD_TLS13_CIPHERS` moves the suites it names to the
+/// front (in the order it names them) and leaves the rest of the preset's list behind them,
+/// so a hello never loses a suite the preset had. Unset - the normal case - is the preset.
+fn suites_for(spec: &FingerprintSpec) -> Vec<u16> {
+    let Some(order) = crate::policy::cipher_order() else {
+        return spec.cipher_suites.to_vec();
+    };
+    let mut suites: Vec<u16> = Vec::with_capacity(spec.cipher_suites.len());
+    for wanted in order {
+        if spec.cipher_suites.contains(wanted) && !suites.contains(wanted) {
+            suites.push(*wanted);
+        }
+    }
+    for suite in spec.cipher_suites {
+        if !suites.contains(suite) {
+            suites.push(*suite);
+        }
+    }
+    suites
+}
+
 fn alpn_data(protocols: &[String]) -> Result<Vec<u8>, TlsError> {
     let mut list = Vec::new();
     for proto in protocols {
@@ -408,7 +429,7 @@ fn build_client_hello_with(
     body.extend_from_slice(params.random);
     body.push(SESSION_ID_LEN as u8);
     body.extend_from_slice(&[0u8; SESSION_ID_LEN]);
-    put_u16_list(&mut body, spec.cipher_suites, grease.cipher)?;
+    put_u16_list(&mut body, &suites_for(spec), grease.cipher)?;
     body.extend_from_slice(&[1, 0]);
 
     let protocols = params.alpn.resolve(spec);
@@ -469,6 +490,12 @@ mod tests {
             *byte = (idx as u8).wrapping_add(1);
         }
         Ok(point)
+    }
+
+    #[test]
+    fn the_preset_list_goes_out_unchanged_without_an_override() {
+        let spec = ClientFingerprint::Chrome.spec().unwrap();
+        assert_eq!(suites_for(spec), spec.cipher_suites);
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {

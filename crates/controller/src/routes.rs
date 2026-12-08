@@ -785,6 +785,8 @@ fn zxsec_payload() -> Value {
             // box, not this process: anything else speaking TLS shows up here too.
             "ktls_enabled": concord_tls::ktls_enabled(),
             "own_hello": concord_tls::tls13_own_hello(),
+            // Empty means the browser preset's order is in use.
+            "cipher_order": concord_tls::tls13_cipher_order(),
             "kernel_connections": ktls.connections,
             "records": { "tx": ktls.tx_sw + ktls.tx_device, "rx": ktls.rx_sw + ktls.rx_device },
             "decrypt_errors": ktls.decrypt_error,
