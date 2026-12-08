@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -242,6 +243,114 @@ static void run_case(const struct run_cfg *cfg, uint32_t payload_len,
 	free(src);
 }
 
+
+/* ---- concurrency probe --------------------------------------------------
+ * The shipping shim serialises every AEAD behind one process-global mutex.
+ * Before removing it we need to know whether the driver itself already
+ * serialises ioctls on one fd: if it does, dropping the user-space lock buys
+ * nothing.
+ */
+struct targ {
+	uint32_t sess;
+	uint32_t iters;
+	uint32_t payload_len;
+	uint32_t tid;
+	uint32_t nthr;
+	uint64_t ns;
+};
+
+/* Each thread owns a disjoint slice of slots so the probe measures the device,
+ * not two threads overwriting one another's plaintext. */
+static uint32_t off_owned(uint32_t tid, uint32_t nthr, uint32_t idx)
+{
+	uint32_t per = g_slots / nthr;
+	uint32_t slot;
+
+	if (per == 0)
+		per = 1;
+	slot = tid * per + (idx % per);
+	if (slot >= g_slots)
+		slot = g_slots - 1;
+	return slot * g_slot_size;
+}
+
+static void *worker(void *raw)
+{
+	struct targ *a = raw;
+	struct zx_sec_op op;
+	uint8_t *src = malloc(a->payload_len);
+	uint64_t t0, t1;
+
+	if (src == NULL)
+		return NULL;
+	memset(src, 0x33, a->payload_len);
+
+	t0 = now_ns();
+	for (uint32_t i = 0; i < a->iters; i++) {
+		uint32_t off = off_owned(a->tid, a->nthr, i);
+
+		memset(&op, 0, sizeof(op));
+		op.sess_id = a->sess;
+		op.dir = ZX_SEC_DIR_ENCRYPT;
+		op.tag_len = TAG_LEN;
+		op.aad_len = AAD_LEN;
+		op.data_off = off + AAD_OFF_SZ;
+		op.aad_off = off;
+		op.payload_len = a->payload_len;
+		op.iv[0] = (uint8_t)i;
+		memcpy(g_arena + off, "quic-header!!", AAD_LEN);
+		memcpy(g_arena + op.data_off, src, a->payload_len);
+
+		struct zx_sec_batch b;
+
+		memset(&b, 0, sizeof(b));
+		b.ops_ptr = (uint64_t)(uintptr_t)&op;
+		b.count = 1;
+		if (ioctl(g_fd, ZX_SEC_IOC_SUBMIT_BATCH, &b) < 0)
+			break;
+	}
+	t1 = now_ns();
+	a->ns = t1 - t0;
+	free(src);
+	return NULL;
+}
+
+static void run_threads(uint32_t nthreads, uint32_t payload_len, uint32_t iters)
+{
+	pthread_t th[8];
+	struct targ args[8];
+	uint32_t sess[8];
+	uint64_t t0, t1;
+	double total_ns, kpps;
+
+	if (nthreads > 8)
+		nthreads = 8;
+	for (uint32_t i = 0; i < nthreads; i++) {
+		if (sess_alloc(ZX_SEC_ALG_AES_128_GCM, 16, &sess[i]) != 0)
+			return;
+		args[i].sess = sess[i];
+		args[i].iters = iters;
+		args[i].payload_len = payload_len;
+		args[i].tid = i;
+		args[i].nthr = nthreads;
+		args[i].ns = 0;
+	}
+	t0 = now_ns();
+	for (uint32_t i = 0; i < nthreads; i++)
+		pthread_create(&th[i], NULL, worker, &args[i]);
+	for (uint32_t i = 0; i < nthreads; i++)
+		pthread_join(th[i], NULL);
+	t1 = now_ns();
+	total_ns = (double)(t1 - t0);
+	kpps = (double)nthreads * (double)iters / total_ns * 1e6;
+	printf("%-22s threads=%u pkt=%-5u ns/op=%9.0f  MB/s=%7.1f  kpps=%7.1f\n",
+	       "J concurrent", nthreads, payload_len,
+	       total_ns / ((double)nthreads * (double)iters),
+	       kpps * (double)payload_len / 1000.0, kpps);
+	for (uint32_t i = 0; i < nthreads; i++)
+		ioctl(g_fd, ZX_SEC_IOC_FREE_SESS, &sess[i]);
+}
+
 int main(int argc, char **argv)
 {
 	struct zx_sec_info dummy;
@@ -286,6 +395,10 @@ int main(int argc, char **argv)
 		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 			run_case(&cases[i], len, sess, n);
 	}
+
+	printf("\n## concurrency (single-op submit, 1250 B)\n");
+	for (uint32_t t = 1; t <= 4; t *= 2)
+		run_threads(t, 1250U, quick ? iters / 8 : iters / 4);
 
 	ioctl(g_fd, ZX_SEC_IOC_FREE_SESS, &sess);
 	return 0;
