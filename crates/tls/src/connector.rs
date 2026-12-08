@@ -64,6 +64,9 @@ pub struct TlsConnector {
     fingerprint: Option<ClientFingerprint>,
     ech: Option<Box<LazyEch>>,
     retry: EchRetry,
+    /// What an own-hello connector was built from, kept so a handshake it cannot finish can
+    /// be retried once with BoringSSL - the same dial, the same node, a layer that works.
+    plain_source: Option<Box<(TlsOptions, Arc<TrustStore>)>>,
 }
 
 /// What a connector with an `ECHConfigList` needs to be rebuilt with the list a server answers
@@ -125,6 +128,16 @@ impl TlsConnector {
     }
 
     fn fixed(options: TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
+        Self::fixed_with(options, trust, crate::policy::own_hello())
+    }
+
+    /// `own_hello` decides the hello for a node that asks for a fingerprint: this crate's
+    /// TLS 1.3 stack, or BoringSSL. The fallback path passes `false` explicitly.
+    fn fixed_with(
+        options: TlsOptions,
+        trust: Arc<TrustStore>,
+        own_hello: bool,
+    ) -> Result<Self, TlsError> {
         let retry = EchRetry {
             source: options
                 .ech_config_list
@@ -145,6 +158,7 @@ impl TlsConnector {
                 engine: Engine::Jls(RealityClient::jls(&options, trust)?),
                 fingerprint: options.client_fingerprint,
                 ech: None,
+                plain_source: None,
                 retry: EchRetry::default(),
             });
         }
@@ -172,6 +186,7 @@ impl TlsConnector {
                 engine: Engine::Reality(client),
                 fingerprint: options.client_fingerprint,
                 ech: None,
+                plain_source: None,
                 retry: EchRetry::default(),
             });
         }
@@ -209,14 +224,17 @@ impl TlsConnector {
                 // layer can go to the kernel. BoringSSL reorders that list by
                 // `EVP_has_aes_hardware()`, which is false on this SoC, so the same node
                 // under `boring` lands on ChaCha20 and stays in user space.
-                if crate::policy::own_hello() {
-                    let client = RealityClient::plain(&options, trust)?;
+                // ECH encrypts the hello with a key this stack does not manage, so a node
+                // that asked for it keeps BoringSSL.
+                if own_hello && options.ech_config_list.is_none() {
+                    let client = RealityClient::plain(&options, trust.clone())?;
                     return Ok(Self {
                         server_name,
                         engine: Engine::Own(client),
                         fingerprint: Some(used),
                         ech: None,
                         retry,
+                        plain_source: Some(Box::new((options, trust))),
                     });
                 }
                 let connector = BoringConnector::new(
@@ -231,6 +249,7 @@ impl TlsConnector {
                     engine: Engine::Boring(connector),
                     fingerprint: Some(used),
                     ech: None,
+                    plain_source: None,
                     retry,
                 });
             }
@@ -252,6 +271,7 @@ impl TlsConnector {
             engine: Engine::Rustls(config),
             fingerprint: None,
             ech: None,
+            plain_source: None,
             retry,
         })
     }
@@ -276,6 +296,7 @@ impl TlsConnector {
             engine: Engine::Rustls(config),
             fingerprint: None,
             ech: None,
+            plain_source: None,
             retry: EchRetry::default(),
         })
     }
@@ -470,12 +491,29 @@ impl TlsConnector {
             )),
             Engine::Boring(connector) if aligned => connector.connect(name, io, kernel).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io, kernel).await?,
-            // REALITY, JLS and the plain own-hello path run their own TLS 1.3 stack, so
-            // the connection they hand back is already whichever record layer this kernel
-            // allows.
-            Engine::Reality(client) | Engine::Jls(client) | Engine::Own(client) => {
-                client.connect(io, &name, kernel).await?
-            }
+            // REALITY and JLS run their own TLS 1.3 stack, so the connection they hand back
+            // is already whichever record layer this kernel allows.
+            Engine::Reality(client) | Engine::Jls(client) => client.connect(io, &name, kernel).await?,
+            // The own hello is a different handset from BoringSSL's: a server that dislikes
+            // something in it would otherwise lose the node outright. One failed handshake
+            // of the kind a hello can cause swaps in the BoringSSL connector for this
+            // connector and asks `dialing_as` for the one retry it already knows how to do.
+            Engine::Own(client) => match client.connect(io, &name, kernel).await {
+                Ok(conn) => conn,
+                Err(err) if hello_can_be_blamed(&err) => {
+                    let Some(source) = &self.plain_source else {
+                        return Err(err);
+                    };
+                    let fallback = Self::fixed_with(source.0.clone(), source.1.clone(), false)?;
+                    tracing::debug!(
+                        error = %err,
+                        "own hello: the server would not take it, retrying with BoringSSL"
+                    );
+                    *lock(&self.retry.adopted) = Some(Arc::new(fallback));
+                    return Err(io::Error::new(err.kind(), Retrying(err)));
+                }
+                Err(err) => return Err(err),
+            },
         };
         if !aligned {
             conn.set_unaligned();
@@ -492,6 +530,16 @@ impl TlsConnector {
 
 fn is_retrying(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|source| source.is::<Retrying>())
+}
+
+/// Whether a handshake failure could be the hello's fault rather than the network's: a
+/// protocol error from our own parser, or an alert the server sent. A timeout or a reset is
+/// the network's, and dialing again would only double the wait.
+fn hello_can_be_blamed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// A verified TLS 1.3 handshake with a caller-chosen session id that returns the raw transport.
