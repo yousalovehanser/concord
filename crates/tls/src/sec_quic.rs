@@ -84,28 +84,30 @@ impl PacketKey for SecPacketKey {
     ) -> Result<Tag, rustls::Error> {
         let nonce = self.nonce(packet_number);
         if let Ok(mut guard) = self.sec.lock() {
+            let mut failure = None;
             if let Some(sec) = guard.as_mut() {
                 let mut tag = [0u8; TAG_LEN];
                 match sec.seal(&nonce, header, payload, &mut tag) {
                     Ok(()) => return Ok(Tag::from(tag.as_slice())),
-                    Err(error) => {
-                        // Encryption has no packet-level excuse: the device was handed the
-                        // exact bytes the software AEAD takes, so a refusal means the
-                        // accelerator (or the shim feeding it) is wrong for this key.
-                        let device_fault = faulted(&error);
-                        if device_fault {
-                            *guard = None;
-                        }
-                        note_once(&format!(
-                            "[zxsec] SEC refused to encrypt a QUIC packet, {}: {error}",
-                            if device_fault {
-                                "hardware disabled for this key"
-                            } else {
-                                "this packet only"
-                            }
-                        ));
-                    }
+                    Err(error) => failure = Some(error),
                 }
+            }
+            // Encryption has no packet-level excuse: the device was handed the exact bytes the
+            // software AEAD takes, so a refusal means the accelerator (or the shim feeding it)
+            // is wrong for this key.
+            if let Some(error) = failure {
+                let device_fault = faulted(&error);
+                if device_fault {
+                    *guard = None;
+                }
+                note_once(&format!(
+                    "[zxsec] SEC refused to encrypt a QUIC packet, {}: {error}",
+                    if device_fault {
+                        "hardware disabled for this key"
+                    } else {
+                        "this packet only"
+                    }
+                ));
             }
         }
         let tag = self
@@ -130,6 +132,7 @@ impl PacketKey for SecPacketKey {
             .len()
             .checked_sub(TAG_LEN)
             .ok_or(rustls::Error::DecryptError)?;
+        let mut hardware_ok = false;
         let mut hardware_error = None;
         if let Ok(mut guard) = self.sec.lock() {
             if let Some(sec) = guard.as_mut() {
@@ -137,10 +140,13 @@ impl PacketKey for SecPacketKey {
                 let mut tag_bytes = [0u8; TAG_LEN];
                 tag_bytes.copy_from_slice(tag);
                 match sec.open(&nonce, header, ciphertext, &tag_bytes) {
-                    Ok(()) => return Ok(payload.get(..split).unwrap_or_default()),
+                    Ok(()) => hardware_ok = true,
                     Err(error) => hardware_error = Some(error),
                 }
             }
+        }
+        if hardware_ok {
+            return Ok(payload.get(..split).unwrap_or_default());
         }
         // The software AEAD is the reference: it decides whether the packet or the device was
         // at fault. A packet that fails both is ordinary on-wire corruption (a stray datagram,
@@ -154,13 +160,14 @@ impl PacketKey for SecPacketKey {
         );
         match (hardware_error, plain) {
             (Some(error), Ok(plain)) => {
+                let plain_len = plain.len();
                 if let Ok(mut guard) = self.sec.lock() {
                     *guard = None;
                 }
                 note_once(&format!(
                     "[zxsec] SEC rejected a valid QUIC packet, hardware disabled for this key: {error}"
                 ));
-                Ok(payload.get(..plain.len()).unwrap_or_default())
+                Ok(payload.get(..plain_len).unwrap_or_default())
             }
             (Some(error), Err(_)) => {
                 if faulted(&error) {
@@ -170,7 +177,10 @@ impl PacketKey for SecPacketKey {
                 }
                 Err(rustls::Error::DecryptError)
             }
-            (None, Ok(plain)) => Ok(payload.get(..plain.len()).unwrap_or_default()),
+            (None, Ok(plain)) => {
+                let plain_len = plain.len();
+                Ok(payload.get(..plain_len).unwrap_or_default())
+            }
             (None, Err(_)) => Err(rustls::Error::DecryptError),
         }
     }
