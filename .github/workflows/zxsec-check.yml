@@ -1,0 +1,19 @@
+name: zxsec-check
+
+# Fast type-check lane: x86 runners start immediately, so a compile error costs minutes
+# instead of a 14-minute arm64 build. Produces no artifact.
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: zxsec-check
+      - name: cargo check (tls + proxy)
+        run: |
+          set -o pipefail
+          cargo check -p concord-tls -p concord-proxy 2>&1 | tail -80

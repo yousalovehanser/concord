@@ -25,9 +25,9 @@ pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     PROVIDER
         .get_or_init(|| {
-            Arc::new(prefer_chacha(prefer_hybrid(
+            Arc::new(prefer_chacha(prefer_hybrid(crate::sec_quic::prefer_sec(
                 rustls_aws_lc::default_provider(),
-            )))
+            ))))
         })
         .clone()
 }
