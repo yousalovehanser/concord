@@ -417,7 +417,9 @@ impl TlsConnector {
     ) -> io::Result<TlsConn> {
         let aligned = reads == Reads::Aligned;
         let mut conn = match &self.engine {
-            Engine::Rustls(config) if reads != Reads::Buffered && crate::ktls::enabled() => {
+            // kTLS covers buffered callers too: the handshake is the same and the kernel
+            // takes the socket either way, so a proxy stack's TLS is not left out.
+            Engine::Rustls(config) if crate::ktls::enabled() => {
                 rustls_backend::connect_kernel(config, name, io, aligned).await?
             }
             Engine::Rustls(config) if reads != Reads::Buffered => TlsConn::Record(Box::new(
