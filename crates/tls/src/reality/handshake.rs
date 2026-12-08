@@ -568,7 +568,7 @@ impl RealityClient {
                     rx_seq: 0,
                     alpn,
                 };
-                match crate::ktls::adopt(RecordIo::new(io), setup)? {
+                match crate::ktls::adopt(io, setup)? {
                     crate::ktls::Takeover::Kernel(conn) => Ok(conn),
                     crate::ktls::Takeover::Engine { io, setup } => {
                         let keys = crate::ciphers::tls13_keys(

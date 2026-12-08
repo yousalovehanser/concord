@@ -619,6 +619,10 @@ pub(crate) fn adopt(io: RecordIo<BoxStream>, setup: Setup) -> io::Result<Takeove
     if !enabled() {
         return give_back(io, setup);
     }
+    // Half a record read ahead is plaintext the kernel would never see.
+    if !io.at_record_boundary() {
+        return give_back(io, setup);
+    }
     let (tx, rx) = match (
         material_owned(setup.suite, &setup.tx),
         material_owned(setup.suite, &setup.rx),
