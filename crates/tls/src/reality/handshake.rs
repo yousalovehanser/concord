@@ -16,6 +16,7 @@ use super::auth::{AUTH_KEY_LEN, AuthPayload, SessionIdAuth};
 use super::cert::{hmac_matches, parse_ed25519_cert};
 use super::hello::SESSION_ID_LEN;
 use super::spider;
+use crate::conn::TlsConn;
 use crate::error::{Refusal, invalid_data, refused, relabel};
 use crate::fingerprints::{ClientFingerprint, FingerprintSpec, Tls13Fingerprint};
 use crate::policy::CertPolicy;
@@ -522,7 +523,7 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<TlsConn> {
         let run = self.connect_tls13(io, name);
         match &self.auth {
             ClientAuth::Jls(_) => tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
@@ -537,7 +538,7 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<TlsConn> {
         let hello = self.hello(name, self.core.policy.now().as_secs())?;
         let Handshake {
             io,
@@ -553,26 +554,59 @@ impl RealityClient {
         } = hello.finish(io).await?;
         let (client_secret, server_secret) =
             application_secrets(hash, &secrets.master, &transcript);
-        let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
-        let stream = Tls13Stream::new(
-            RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
-            group,
-        );
         match outcome {
-            ClientAuthOutcome::Authenticated => Ok(stream),
-            ClientAuthOutcome::JlsFallback(action) => {
-                if action == JlsFallback::Browser {
-                    self.browser.jls_fallback(stream, name).await;
-                }
-                Err(invalid_data("jls authentication failed"))
-            }
-            ClientAuthOutcome::RealityFallback => {
-                let sni = match name {
-                    ServerName::DnsName(dns) => dns.as_ref().to_owned(),
-                    _ => String::new(),
+            ClientAuthOutcome::Authenticated => {
+                // The kernel takes the records when it can; otherwise the record stream
+                // below is built from the material it handed back, unchanged.
+                let setup = crate::ktls::Setup {
+                    suite,
+                    tx: client_secret,
+                    rx: server_secret,
+                    tx_seq: 0,
+                    rx_seq: 0,
+                    alpn,
                 };
-                self.browser.spawn(stream, sni);
-                Err(invalid_data("REALITY authentication failed"))
+                match crate::ktls::adopt(RecordIo::new(io), setup)? {
+                    crate::ktls::Takeover::Kernel(conn) => Ok(conn),
+                    crate::ktls::Takeover::Engine { io, setup } => {
+                        let keys = crate::ciphers::tls13_keys(
+                            setup.suite,
+                            setup.tx,
+                            setup.rx,
+                            setup.tx_seq,
+                            setup.rx_seq,
+                        )?;
+                        let stream = Tls13Stream::new(
+                            RecordStream::new(io, keys, setup.alpn, Vec::new(), Vec::new()),
+                            group,
+                        );
+                        Ok(TlsConn::Tls13(Box::new(stream)))
+                    }
+                }
+            }
+            outcome => {
+                let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
+                let stream = Tls13Stream::new(
+                    RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
+                    group,
+                );
+                match outcome {
+                    ClientAuthOutcome::JlsFallback(action) => {
+                        if action == JlsFallback::Browser {
+                            self.browser.jls_fallback(stream, name).await;
+                        }
+                        Err(invalid_data("jls authentication failed"))
+                    }
+                    ClientAuthOutcome::RealityFallback => {
+                        let sni = match name {
+                            ServerName::DnsName(dns) => dns.as_ref().to_owned(),
+                            _ => String::new(),
+                        };
+                        self.browser.spawn(stream, sni);
+                        Err(invalid_data("REALITY authentication failed"))
+                    }
+                    ClientAuthOutcome::Authenticated => unreachable!("handled above"),
+                }
             }
         }
     }

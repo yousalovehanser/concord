@@ -430,9 +430,9 @@ impl TlsConnector {
             )),
             Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
-            Engine::Reality(client) | Engine::Jls(client) => {
-                TlsConn::Tls13(Box::new(client.connect(io, &name).await?))
-            }
+            // REALITY and JLS run their own TLS 1.3 stack, so the connection they hand back
+            // is already whichever record layer this kernel allows.
+            Engine::Reality(client) | Engine::Jls(client) => client.connect(io, &name).await?,
         };
         if !aligned {
             conn.set_unaligned();
