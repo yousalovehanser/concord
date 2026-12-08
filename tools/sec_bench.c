@@ -112,7 +112,10 @@ static int sess_alloc(uint32_t alg, uint32_t key_len, uint32_t *out)
 /* Rotating 64 KiB slots, exactly like the shipping shim. */
 static uint32_t off_rotate(uint32_t idx, uint32_t len)
 {
-	uint32_t base = (idx % g_slots) * g_slot_size;
+	uint32_t base;
+
+	(void)len;
+	base = (idx % g_slots) * g_slot_size;
 
 	return base + AAD_OFF_SZ;
 }

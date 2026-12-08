@@ -35,7 +35,7 @@ jobs:
                 -I crates/zxsec/c \
                 tools/sec_bench.c \
                 -o sec_bench &&
-            file sec_bench && ls -lh sec_bench
+            ls -lh sec_bench
           '
 
       - name: Smoke check (x86 host, expect ENODEV)
