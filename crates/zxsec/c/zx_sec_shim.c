@@ -62,6 +62,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "zx279133_sec.h"
@@ -79,6 +80,11 @@
 #define ZXSEC_AAD_RESERVE 128U
 #define ZXSEC_OP_ALIGN 64U
 #define ZXSEC_BATCH_MAX 64U
+/* A follower spins this long before sleeping on the condvar. The device answers
+ * in a few microseconds, so most of the time the futex round trip costs more
+ * than the wait it would save; `go-zx279133-sec` uses the same window.
+ * CONCORD_ZXSEC_SPIN_US overrides it, and 0 restores a pure condvar wait. */
+#define ZXSEC_SPIN_US_DEFAULT 15U
 
 /* Payloads below this are cheaper in software than in a device round trip. The
  * PD0 1Q-Mux queue has the higher setup cost, so it takes the larger window. */
@@ -131,6 +137,7 @@ struct zxsec_state {
 	bool ready;
 	bool no_submit_one;
 	uint32_t min_bytes;
+	uint32_t spin_us;
 	uint64_t submit_one_ok;
 	uint64_t submit_one_fallback;
 	int rc;
@@ -208,6 +215,20 @@ static uint32_t zxsec_min_bytes_from_env(void)
 	}
 	return (g_zxsec.info.queue_id == 0) ? ZXSEC_MIN_BYTES_SINGLE_QUEUE
 					    : ZXSEC_MIN_BYTES_MULTI_QUEUE;
+}
+
+static uint32_t zxsec_spin_us_from_env(void)
+{
+	const char *env = getenv("CONCORD_ZXSEC_SPIN_US");
+
+	if (env != NULL) {
+		char *end = NULL;
+		unsigned long value = strtoul(env, &end, 10);
+
+		if (end != env && *end == '\0')
+			return (uint32_t)value;
+	}
+	return ZXSEC_SPIN_US_DEFAULT;
 }
 
 static void zxsec_init_once(void)
@@ -304,6 +325,7 @@ static void zxsec_init_once(void)
 	}
 
 	g_zxsec.min_bytes = zxsec_min_bytes_from_env();
+	g_zxsec.spin_us = zxsec_spin_us_from_env();
 	g_zxsec.ready = true;
 	g_zxsec.rc = 0;
 	return;
@@ -443,11 +465,45 @@ static int zxsec_submit_leader(struct zx_sec_op *first)
 		for (i = 0; i < n; i++) {
 			reqs[i]->op = ops[i];
 			reqs[i]->rc = ops[i].status;
-			reqs[i]->done = true;
+			__atomic_store_n(&reqs[i]->done, true, __ATOMIC_RELEASE);
 		}
 		pthread_cond_broadcast(&b->cv);
 	}
 	return first_rc;
+}
+
+/* A hint that this is a spin, not a wait: cheap enough to run in a 15 us loop
+ * and portable across the targets this bridge is compiled for. */
+#if defined(__aarch64__) || defined(__arm__)
+#define ZXSEC_CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#elif defined(__x86_64__) || defined(__i386__)
+#define ZXSEC_CPU_RELAX() __asm__ __volatile__("pause" ::: "memory")
+#else
+#define ZXSEC_CPU_RELAX() __asm__ __volatile__("" ::: "memory")
+#endif
+
+/* Short spin before the futex: the device answers in a few microseconds, so a
+ * follower that sleeps immediately pays a wakeup and a reschedule for a wait it
+ * could have covered by yielding. Returns true when the op completed. */
+static bool zxsec_spin_for_done(struct zxsec_req *req)
+{
+	struct timespec start, now;
+
+	if (g_zxsec.spin_us == 0)
+		return false;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (;;) {
+		long elapsed_us;
+
+		if (__atomic_load_n(&req->done, __ATOMIC_ACQUIRE))
+			return true;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		elapsed_us = (long)(now.tv_sec - start.tv_sec) * 1000000L +
+			     (long)(now.tv_nsec - start.tv_nsec) / 1000L;
+		if (elapsed_us >= (long)g_zxsec.spin_us)
+			return false;
+		ZXSEC_CPU_RELAX();
+	}
 }
 
 /* Everything submitted here already lives in a private lane region, so
@@ -475,8 +531,17 @@ static int zxsec_submit(struct zx_sec_op *op)
 	else
 		b->head = &req;
 	b->tail = &req;
+	pthread_mutex_unlock(&b->mu);
 
-	while (!req.done)
+	/* The mutex is not held here on purpose: the leader needs it to drain, and
+	 * the op/rc writes it makes are published by the release store on `done`. */
+	if (zxsec_spin_for_done(&req)) {
+		*op = req.op;
+		return req.rc;
+	}
+
+	pthread_mutex_lock(&b->mu);
+	while (!__atomic_load_n(&req.done, __ATOMIC_ACQUIRE))
 		pthread_cond_wait(&b->cv, &b->mu);
 	pthread_mutex_unlock(&b->mu);
 

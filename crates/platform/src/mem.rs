@@ -243,6 +243,32 @@ fn resolve_os_proc_available_memory() -> Option<unsafe extern "C" fn() -> libc::
     }
 }
 
+/// Total physical memory the OS reports, or `None` when it will not say.
+///
+/// Used once at startup to decide whether this host can survive a kernel OOM kill: on a
+/// 256-512 MiB router the kernel kills whichever task is largest, which is the proxy, and
+/// the router loses its data plane. A host this small runs the memory watchdog even when
+/// the profile never asked for it, so caches are shed instead of the process being killed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn total_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo_total(&meminfo)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn total_memory() -> Option<u64> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
 /// Memory currently available to this process before OS/cgroup pressure, matching
 /// `sing/common/memory` (`Available()`). Returns `Some(0)` when memory is exhausted (including
 /// iOS `os_proc_available_memory() == 0` and finite Linux cgroups with unreadable usage), and
@@ -371,6 +397,16 @@ mod tests {
         let status = "Name:\tcore\nVmPeak:\t 200 kB\nVmRSS:\t   1234 kB\nThreads:\t4\n";
         assert_eq!(parse_vm_rss(status), Some(1234 * 1024));
         assert_eq!(parse_vm_rss("Name:\tcore\n"), None);
+    }
+
+    #[test]
+    fn memtotal_is_read_from_meminfo_and_a_missing_line_is_none() {
+        assert_eq!(
+            parse_meminfo_total("MemTotal:       420164 kB\nMemAvailable: 8192000 kB\n"),
+            Some(420164 * 1024)
+        );
+        assert_eq!(parse_meminfo_total("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_meminfo_total("MemTotal: garbage kB\n"), None);
     }
 
     #[test]

@@ -77,6 +77,29 @@ impl WatchdogConfig {
             report_only,
         }
     }
+
+    /// Hosts too small to survive a kernel OOM kill run the watchdog even when nothing asked
+    /// for it. The kernel picks the largest task, and on a 256-512 MiB router that is always
+    /// this process: a burst that grows a cache by a few MiB costs the whole data plane, while
+    /// the same pressure handled here only costs the caches. An explicit configuration always
+    /// wins; this fills in the default only when no source enabled the watchdog.
+    pub fn or_small_host_default(mut self) -> Self {
+        const SMALL_HOST_BYTES: u64 = 512 * 1024 * 1024;
+        if self.enabled {
+            return self;
+        }
+        let Some(total) = concord_platform::mem::total_memory() else {
+            return self;
+        };
+        if total > SMALL_HOST_BYTES {
+            return self;
+        }
+        self.enabled = true;
+        if self.safety_margin == 0 {
+            self.safety_margin = DEFAULT_SAFETY_MARGIN;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

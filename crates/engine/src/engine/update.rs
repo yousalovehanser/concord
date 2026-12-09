@@ -201,6 +201,7 @@ impl Engine {
             &self.cli_watchdog.load(),
             &applied.general,
         )
+        .or_small_host_default()
     }
 
     pub(super) fn watchdog_config_for(&self, applied: &Applied) -> crate::oom::WatchdogConfig {
