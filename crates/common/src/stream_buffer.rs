@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -10,9 +10,36 @@ use crate::sync::lock;
 
 pub const COPY_BUFFER_SIZE: usize = 32 * 1024;
 const FIRST_CLASS: usize = 6;
-const CLASSES: usize = 11;
-/// What one relay write can release at once: `net::relay`'s batch of 8 buffers.
+/// Classes cover 64 B..1 MiB, so `copy_buffer_size` may grow the copy buffer past 64 KiB
+/// while its storage still comes from the class pool instead of a fresh allocation.
+const CLASSES: usize = 15;
+/// What one relay write can release at once: `net::relay`'s batch of 8 buffers. The cache
+/// keeps this many 32 KiB buffers, so a bigger copy buffer caches fewer of them.
+const LOCAL_BYTES: usize = 8 * COPY_BUFFER_SIZE;
 const LOCAL_LIMIT: usize = 8;
+
+/// How many buffers of `size` one thread may keep for reuse: eight 32 KiB buffers' worth,
+/// never more than eight, so small buffers keep their old depth and big ones cache fewer.
+fn cache_limit(size: usize) -> usize {
+    (LOCAL_BYTES / size).clamp(1, LOCAL_LIMIT)
+}
+
+/// The generic copy buffer size: `CONCORD_COPY_BUFFER_KB` (16..=1024, default 32), read once.
+///
+/// A plain TCP relay read fills this buffer and hands all of it to one write, so a larger
+/// value lets a single write carry several 16 KiB TLS records; the record engine can then
+/// keep more than one of them in flight per write instead of one per buffer.
+pub fn copy_buffer_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("CONCORD_COPY_BUFFER_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|kib| (16..=1024).contains(kib))
+            .unwrap_or(COPY_BUFFER_SIZE / 1024)
+            * 1024
+    })
+}
 
 thread_local! {
     static BUFFERS: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
@@ -39,10 +66,11 @@ fn recycle(storage: Box<[u8]>) {
     if crate::pressure::under_memory_pressure() {
         return;
     }
+    let limit = cache_limit(storage.len());
     let overflow = BUFFERS
         .try_with(|buffers| {
             let mut buffers = buffers.borrow_mut();
-            if buffers.len() < LOCAL_LIMIT {
+            if buffers.len() < limit {
                 buffers.push(storage);
                 None
             } else {
@@ -52,7 +80,7 @@ fn recycle(storage: Box<[u8]>) {
         .unwrap_or(None);
     if let Some(storage) = overflow {
         let mut buffers = lock(&SHARED);
-        if buffers.len() < LOCAL_LIMIT * crate::packet::workers() {
+        if buffers.len() < limit * crate::packet::workers() {
             buffers.push(storage);
         }
     }
@@ -172,14 +200,15 @@ pub struct ReadBufferOptions {
 
 impl ReadBufferOptions {
     pub fn for_copy(reader: BufferRequirements, writer: BufferRequirements) -> io::Result<Self> {
+        let copy_size = copy_buffer_size();
         let mtu = reader.mtu.max(writer.mtu);
-        let capacity = if mtu > 0 && mtu <= COPY_BUFFER_SIZE {
+        let capacity = if mtu > 0 && mtu <= copy_size {
             mtu.checked_add(reader.front)
                 .and_then(|n| n.checked_add(writer.front))
                 .and_then(|n| n.checked_add(writer.rear))
                 .ok_or(io::ErrorKind::InvalidInput)?
         } else {
-            COPY_BUFFER_SIZE
+            copy_size
         };
         if writer
             .front
