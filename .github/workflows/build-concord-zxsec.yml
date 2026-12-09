@@ -26,6 +26,13 @@ on:
 permissions:
   contents: write
 
+# 同一分支只保留最新一次运行：脚本重试、连点两次、或 push 与 dispatch 撞在一起
+# 时，旧的那条会被取消，不会两条同时占 runner 各跑十几分钟（#36/#37 就是这样白跑的）。
+# 注意 cancellation 只在 job 仍在排队/运行时生效，已完成的运行不受影响。
+concurrency:
+  group: build-zxsec-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     # ubuntu-24.04-arm = 原生 arm64（公开仓库免费）
