@@ -1,0 +1,14 @@
+commit 150e7d813ab5ec0e0ee831291d96a642ef2eac53
+run https://github.com/yousalovehanser/concord/actions/runs/48250761315
+
+/tmp/lib.log:error[E0603]: module `mem` is private
+/tmp/lib.log-  --> crates/engine/src/oom.rs:91:45
+/tmp/lib.log-   |
+/tmp/lib.log-91 |         let Some(total) = concord_platform::mem::total_memory() else {
+/tmp/lib.log-   |                                             ^^^  ------------ function `total_memory` is not publicly re-exported
+/tmp/lib.log-   |                                             |
+/tmp/lib.log-   |                                             private module
+/tmp/lib.log-   |
+/tmp/lib.log-note: the module `mem` is defined here
+--
+/tmp/lib.log:error: could not compile `concord-engine` (lib) due to 1 previous error
