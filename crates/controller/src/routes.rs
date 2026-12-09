@@ -775,6 +775,8 @@ fn zxsec_payload() -> Value {
         },
     });
 
+    let capability = concord_tls::tls13_device_support();
+
     json!({
         "enabled": enabled,
         "disabled_by_env": disabled_by_env,
@@ -787,6 +789,15 @@ fn zxsec_payload() -> Value {
             "own_hello": concord_tls::tls13_own_hello(),
             // Empty means the browser preset's order is in use.
             "cipher_order": concord_tls::tls13_cipher_order(),
+            // "preset" | "auto" | "custom", and whether the hello offers AES-GCM alone.
+            "cipher_source": concord_tls::tls13_cipher_source(),
+            "aes_only": concord_tls::tls13_aes_only(),
+            // What `auto` decided from, so a surprising order can be explained.
+            "capability": {
+                "cpu_aes": capability.cpu_aes,
+                "hw_aes_gcm": capability.hw_aes_gcm,
+                "ktls": capability.ktls,
+            },
             "kernel_connections": ktls.connections,
             "records": { "tx": ktls.tx_sw + ktls.tx_device, "rx": ktls.rx_sw + ktls.rx_device },
             "decrypt_errors": ktls.decrypt_error,

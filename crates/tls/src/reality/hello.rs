@@ -110,7 +110,27 @@ fn put_u16_list(out: &mut Vec<u8>, values: &[u16], grease: u16) -> Result<(), Tl
 /// The suites to offer, in order: `CONCORD_TLS13_CIPHERS` moves the suites it names to the
 /// front (in the order it names them) and leaves the rest of the preset's list behind them,
 /// so a hello never loses a suite the preset had. Unset - the normal case - is the preset.
+/// The preset's list, reordered by `CONCORD_TLS13_CIPHERS` when it is set, and narrowed to
+/// AES-GCM when `CONCORD_TLS13_CIPHER_MODE=force` asks for a negotiation that cannot end on a
+/// suite the SEC block has no driver for.
 fn suites_for(spec: &FingerprintSpec) -> Vec<u16> {
+    let mut suites = ordered_suites(spec);
+    if crate::policy::aes_only() {
+        let aes: Vec<u16> = suites
+            .iter()
+            .copied()
+            .filter(|id| matches!(*id, TLS13_AES_128_GCM | TLS13_AES_256_GCM))
+            .collect();
+        // A preset that offers no AES-GCM at all keeps its list: sending an empty one would
+        // fail the handshake before the server ever saw a suite.
+        if !aes.is_empty() {
+            suites = aes;
+        }
+    }
+    suites
+}
+
+fn ordered_suites(spec: &FingerprintSpec) -> Vec<u16> {
     let Some(order) = crate::policy::cipher_order() else {
         return spec.cipher_suites.to_vec();
     };
@@ -127,6 +147,10 @@ fn suites_for(spec: &FingerprintSpec) -> Vec<u16> {
     }
     suites
 }
+
+/// RFC 8446 B.4.
+const TLS13_AES_128_GCM: u16 = 0x1301;
+const TLS13_AES_256_GCM: u16 = 0x1302;
 
 fn alpn_data(protocols: &[String]) -> Result<Vec<u8>, TlsError> {
     let mut list = Vec::new();
