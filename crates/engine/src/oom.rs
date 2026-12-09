@@ -88,7 +88,7 @@ impl WatchdogConfig {
         if self.enabled {
             return self;
         }
-        let Some(total) = concord_platform::mem::total_memory() else {
+        let Some(total) = concord_platform::total_memory() else {
             return self;
         };
         if total > SMALL_HOST_BYTES {
