@@ -14,9 +14,11 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "concord 的分支 / 标签 / commit"
+        description: "concord 的分支 / 标签 / commit（留空 = 当前分支）"
         required: false
-        default: main
+        # 这里留空是有意的：默认值写成 main 会让「手动派发」悄悄去编 main，
+        # 提交里的改动一个都编不到（而且 main 上没有 .github/ci，会以缺文件失败）。
+        default: 
   push:
     tags: ["v*"]
     branches: ["feat/**"]
@@ -35,7 +37,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository }}   # 自己的 fork，方便以后加 ZTE 定制
-          ref: ${{ github.event.inputs.ref || github.ref_name }}
+          ref: ${{ github.event.inputs.ref || github.ref_name }}   # 空输入 = 触发时的那个分支
           path: src
 
       - name: Build in Alpine (native aarch64 + musl)
