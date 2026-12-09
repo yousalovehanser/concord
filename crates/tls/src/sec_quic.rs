@@ -59,6 +59,11 @@ struct SecPacketKey {
     /// Hardware context, reused by every packet of the connection in this direction.
     sec: Mutex<Option<ZxSession>>,
     iv: Iv,
+    /// Enough of the derivation to rebuild `sec` when the device says the session
+    /// id is no longer ours. The key bytes are already resident in `key`, so this
+    /// duplicates them rather than adding a new secret to the process.
+    zx: ZxAlgorithm,
+    key_bytes: Box<[u8]>,
 }
 
 impl SecPacketKey {
@@ -67,11 +72,80 @@ impl SecPacketKey {
             key,
             sec: Mutex::new(zx_session(zx, key_bytes)),
             iv,
+            zx,
+            key_bytes: key_bytes.into(),
         }
     }
 
     fn nonce(&self, packet_number: u64) -> [u8; 12] {
         Nonce::new(&self.iv, packet_number).0
+    }
+
+    /// Rebuilds a dropped hardware context from the stored key material.
+    fn rearm(&self) -> Option<ZxSession> {
+        zx_session(self.zx, &self.key_bytes)
+    }
+
+    /// Seals through the device, rebuilding the session once when the kernel reports the id
+    /// is no longer ours. Returns the tag, or the device error that survived the rebuild.
+    fn seal_hw(
+        &self,
+        guard: &mut Option<ZxSession>,
+        nonce: &[u8; 12],
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], concord_zxsec::Error> {
+        let mut tag = [0u8; TAG_LEN];
+        for attempt in 0..2 {
+            let Some(sec) = guard.as_mut() else {
+                return Err(concord_zxsec::Error::Unavailable);
+            };
+            match sec.seal(nonce, header, payload, &mut tag) {
+                Ok(()) => return Ok(tag),
+                Err(error) if attempt == 0 && stale_session(&error) => {
+                    *guard = self.rearm();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(concord_zxsec::Error::Unavailable)
+    }
+
+    /// Same contract as [`Self::seal_hw`] for the receive direction.
+    fn open_hw(
+        &self,
+        guard: &mut Option<ZxSession>,
+        nonce: &[u8; 12],
+        header: &[u8],
+        payload: &mut [u8],
+        split: usize,
+    ) -> Result<(), concord_zxsec::Error> {
+        for attempt in 0..2 {
+            let Some(sec) = guard.as_mut() else {
+                return Err(concord_zxsec::Error::Unavailable);
+            };
+            let (ciphertext, tag) = payload.split_at_mut(split);
+            let mut tag_bytes = [0u8; TAG_LEN];
+            tag_bytes.copy_from_slice(tag);
+            match sec.open(nonce, header, ciphertext, &tag_bytes) {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt == 0 && stale_session(&error) => {
+                    *guard = self.rearm();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(concord_zxsec::Error::Unavailable)
+    }
+}
+
+impl Drop for SecPacketKey {
+    fn drop(&mut self) {
+        // The bytes are a second copy of the traffic key; clear them on the way out.
+        for byte in self.key_bytes.iter_mut() {
+            *byte = 0;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -87,10 +161,9 @@ impl PacketKey for SecPacketKey {
             concord_zxsec::note_short_tx(payload.len());
         } else if let Ok(mut guard) = self.sec.lock() {
             let mut failure = None;
-            if let Some(sec) = guard.as_mut() {
-                let mut tag = [0u8; TAG_LEN];
-                match sec.seal(&nonce, header, payload, &mut tag) {
-                    Ok(()) => return Ok(Tag::from(tag.as_slice())),
+            if guard.is_some() {
+                match self.seal_hw(&mut *guard, &nonce, header, payload) {
+                    Ok(tag) => return Ok(Tag::from(tag.as_slice())),
                     Err(error) => failure = Some(error),
                 }
             }
@@ -139,11 +212,8 @@ impl PacketKey for SecPacketKey {
         if below_device_cutoff(payload.len()) {
             concord_zxsec::note_short_rx(payload.len());
         } else if let Ok(mut guard) = self.sec.lock() {
-            if let Some(sec) = guard.as_mut() {
-                let (ciphertext, tag) = payload.split_at_mut(split);
-                let mut tag_bytes = [0u8; TAG_LEN];
-                tag_bytes.copy_from_slice(tag);
-                match sec.open(&nonce, header, ciphertext, &tag_bytes) {
+            if guard.is_some() {
+                match self.open_hw(&mut *guard, &nonce, header, payload, split) {
                     Ok(()) => hardware_ok = true,
                     Err(error) => hardware_error = Some(error),
                 }
@@ -165,11 +235,22 @@ impl PacketKey for SecPacketKey {
         match (hardware_error, plain) {
             (Some(error), Ok(plain)) => {
                 let plain_len = plain.len();
-                if let Ok(mut guard) = self.sec.lock() {
-                    *guard = None;
+                // A refusal that survived the rebuild is not the same thing as a device
+                // fault: an over-long AAD or a full session table only costs this packet,
+                // and dropping the context then would throw away a working accelerator.
+                let device_fault = faulted(&error);
+                if device_fault {
+                    if let Ok(mut guard) = self.sec.lock() {
+                        *guard = None;
+                    }
                 }
                 note_once(&format!(
-                    "[zxsec] SEC rejected a valid QUIC packet, hardware disabled for this key: {error}"
+                    "[zxsec] SEC rejected a valid QUIC packet, {}: {error}",
+                    if device_fault {
+                        "hardware disabled for this key"
+                    } else {
+                        "this packet only"
+                    }
                 ));
                 Ok(payload.get(..plain_len).unwrap_or_default())
             }
@@ -234,6 +315,17 @@ fn below_device_cutoff(len: usize) -> bool {
 fn faulted(error: &concord_zxsec::Error) -> bool {
     use concord_zxsec::Error;
     matches!(error, Error::Unavailable | Error::Hardware(_))
+}
+
+/// `-ENOENT` from the submit path means the kernel no longer recognises this session id as
+/// ours: `zx_sec_prepare_op()` answers it when the slot's owner is a different file or its
+/// refcount already fell to zero. The driver frees a slot as soon as the last reference goes
+/// away and hands the same id to the next allocation, so a long-lived key can lose its slot
+/// to someone else and never learn about it. The key material is untouched, so one rebuild
+/// makes the id ours again; treating it as a dead accelerator would cost the whole connection
+/// its hardware path over a bookkeeping race.
+fn stale_session(error: &concord_zxsec::Error) -> bool {
+    matches!(error, concord_zxsec::Error::Hardware(-2))
 }
 
 /// Logs once per process. The fallback path runs per packet, so an unfiltered message would
