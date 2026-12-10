@@ -277,6 +277,53 @@ fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
 /// Linux/Android read the root cgroup paths and `/proc/meminfo`, matching
 /// `sing/common/memory/memory_linux.go:56-67` (non-root cgroup paths and `RLIMIT` are not read).
 #[cfg(any(target_os = "linux", target_os = "android"))]
+/// Memory budget a router-sized box can afford, keyed to total RAM exactly as the published
+/// `sing-box 1.14.8-zxsec.1` build sizes its adaptive `GOMEMLIMIT`:
+/// `128M->24MiB, 256M->36MiB, 512M->56MiB, 1G->96MiB`. Tiers are joined linearly so an installed
+/// size between them (a 416 MiB box, say) lands between the published steps instead of snapping
+/// to the lower one; anything above the last tier stays at 96 MiB.
+pub fn adaptive_memory_budget(total: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const TIERS: [(u64, u64); 4] = [
+        (128 * MIB, 24 * MIB),
+        (256 * MIB, 36 * MIB),
+        (512 * MIB, 56 * MIB),
+        (1024 * MIB, 96 * MIB),
+    ];
+    let (first_total, first_budget) = TIERS[0];
+    if total <= first_total {
+        return first_budget;
+    }
+    for pair in TIERS.windows(2) {
+        let (low_total, low_budget) = pair[0];
+        let (high_total, high_budget) = pair[1];
+        if total <= high_total {
+            let span = high_total - low_total;
+            let offset = total - low_total;
+            return low_budget + offset * (high_budget - low_budget) / span;
+        }
+    }
+    TIERS[3].1
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::adaptive_memory_budget;
+
+    #[test]
+    fn adaptive_budget_matches_the_published_sing_box_steps() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(adaptive_memory_budget(64 * MIB), 24 * MIB);
+        assert_eq!(adaptive_memory_budget(128 * MIB), 24 * MIB);
+        assert_eq!(adaptive_memory_budget(256 * MIB), 36 * MIB);
+        assert_eq!(adaptive_memory_budget(512 * MIB), 56 * MIB);
+        assert_eq!(adaptive_memory_budget(1024 * MIB), 96 * MIB);
+        assert_eq!(adaptive_memory_budget(2048 * MIB), 96 * MIB);
+        assert_eq!(adaptive_memory_budget(416 * MIB), 36 * MIB + 20 * MIB * 160 / 256);
+        assert!(adaptive_memory_budget(400 * MIB) < adaptive_memory_budget(500 * MIB));
+    }
+}
+
 pub fn available_memory() -> Option<u64> {
     available_memory_in(
         std::path::Path::new("/sys/fs/cgroup"),

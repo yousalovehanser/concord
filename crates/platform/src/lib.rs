@@ -15,6 +15,7 @@ pub mod ktls;
 mod limits;
 mod mem;
 pub mod mmap;
+pub mod npu_tun;
 mod native;
 mod netinfo;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

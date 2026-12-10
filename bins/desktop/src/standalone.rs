@@ -18,7 +18,9 @@ Usage: concord run [-c <file>] [-d <directory>] [options]
   -d, --directory <directory>         Home of the working config, geo data and provider caches
                                       [default: ~/.config/concord]
       --memory-watchdog               Enable the process memory watchdog (Available mode)
-      --memory-limit <bytes>          Enable the watchdog with a process memory limit in bytes
+      --memory-limit <bytes|auto>     Enable the watchdog with a process memory limit in bytes,
+                                      or `auto` to derive it from total RAM (128M:24MiB,
+                                      256M:36MiB, 512M:56MiB, 1G:96MiB, linear between)
       --memory-safety-margin <bytes>  Safety margin in bytes for the memory watchdog
       --memory-report-only            Log memory pressure without closing connections
   -h, --help                          Print this help
@@ -40,6 +42,7 @@ pub struct Options {
     pub home: PathBuf,
     pub memory_watchdog: Option<bool>,
     pub memory_limit: Option<u64>,
+    pub memory_limit_auto: bool,
     pub memory_safety_margin: Option<u64>,
     pub memory_report_only: Option<bool>,
 }
@@ -49,6 +52,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut home = None;
     let mut memory_watchdog = None;
     let mut memory_limit = None;
+    let mut memory_limit_auto = false;
     let mut memory_safety_margin = None;
     let mut memory_report_only = None;
     let mut args = args.into_iter();
@@ -67,11 +71,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--memory-report-only" => memory_report_only = Some(true),
             "--memory-limit" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                memory_limit = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
-                );
+                if value == "auto" {
+                    memory_limit = None;
+                    memory_limit_auto = true;
+                } else {
+                    memory_limit = Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
+                    );
+                    memory_limit_auto = false;
+                }
             }
             "--memory-safety-margin" => {
                 let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
@@ -93,6 +103,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         home,
         memory_watchdog,
         memory_limit,
+        memory_limit_auto,
         memory_safety_margin,
         memory_report_only,
     }))
@@ -138,9 +149,31 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         })
         .await
         .map_err(|err| err.to_string())?;
+    let memory_limit = match (options.memory_limit, options.memory_limit_auto) {
+        (Some(limit), _) => Some(limit),
+        (None, true) => match concord_platform::total_memory() {
+            Some(total) => {
+                let limit = concord_platform::adaptive_memory_budget(total);
+                eprintln!(
+                    "[INFO] memory-limit auto: total {} MiB -> limit {} MiB",
+                    total / (1024 * 1024),
+                    limit / (1024 * 1024)
+                );
+                Some(limit)
+            }
+            None => {
+                eprintln!(
+                    "[WARNING] memory-limit auto: total RAM is unknown on this host, \
+                     falling back to Available mode"
+                );
+                None
+            }
+        },
+        (None, false) => None,
+    };
     control.set_cli_watchdog_options(concord_proto::types::Options {
         memory_watchdog: options.memory_watchdog,
-        memory_limit: options.memory_limit,
+        memory_limit,
         memory_safety_margin: options.memory_safety_margin,
         memory_report_only: options.memory_report_only,
         ..Default::default()
@@ -269,12 +302,41 @@ mod tests {
     }
 
     #[test]
+    fn memory_limit_auto_is_a_keyword_and_a_byte_count_is_not() {
+        let auto = parse_args(&["-d", "home", "--memory-limit", "auto"]).unwrap();
+        let Command::Run(options) = auto else {
+            panic!("expected a run command");
+        };
+        assert!(options.memory_limit_auto);
+        assert_eq!(options.memory_limit, None);
+
+        // A later numeric value wins over an earlier `auto`, and vice versa.
+        let Command::Run(options) =
+            parse_args(&["-d", "home", "--memory-limit", "auto", "--memory-limit", "1048576"])
+                .unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert!(!options.memory_limit_auto);
+        assert_eq!(options.memory_limit, Some(1_048_576));
+        let Command::Run(options) =
+            parse_args(&["-d", "home", "--memory-limit", "1048576", "--memory-limit", "auto"])
+                .unwrap()
+        else {
+            panic!("expected a run command");
+        };
+        assert!(options.memory_limit_auto);
+        assert_eq!(options.memory_limit, None);
+    }
+
+    #[test]
     fn config_and_directory_are_read_in_either_spelling() {
         let expected = Command::Run(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
             memory_watchdog: None,
             memory_limit: None,
+            memory_limit_auto: false,
             memory_safety_margin: None,
             memory_report_only: None,
         });
@@ -284,6 +346,7 @@ mod tests {
             home: PathBuf::from("home"),
             memory_watchdog: Some(true),
             memory_limit: Some(104_857_600),
+            memory_limit_auto: false,
             memory_safety_margin: Some(5_242_880),
             memory_report_only: Some(true),
         });
@@ -351,6 +414,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             memory_watchdog: None,
             memory_limit: None,
+            memory_limit_auto: false,
             memory_safety_margin: None,
             memory_report_only: None,
         };
@@ -407,6 +471,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             memory_watchdog: Some(true),
             memory_limit: Some(256 << 20),
+            memory_limit_auto: false,
             memory_safety_margin: Some(16 << 20),
             memory_report_only: Some(true),
         };
