@@ -682,6 +682,124 @@ uint32_t zxsec_min_bytes(void)
 	return g_zxsec.min_bytes;
 }
 
+/* Test-only microbenchmark behind `GET /zxsec/bench`.
+ *
+ * mode 0: one SUBMIT_ONE per op (what the data path does today)
+ * mode 1: `batch` ops per SUBMIT_BATCH ioctl
+ * mode 2: no device at all, just the two arena copies
+ *
+ * Bytes are put in the arena once, so 0 and 1 measure the syscall and the
+ * device; 2 measures what a copy round trip would cost on its own. */
+int zxsec_bench(uint32_t len, uint32_t batch, uint32_t iters, uint32_t mode,
+		uint64_t *out_ns, uint64_t *out_ops, uint32_t *out_batch)
+{
+	struct zx_sec_op ops[ZXSEC_BATCH_MAX];
+	uint8_t key[16];
+	struct timespec t0, t1;
+	uint32_t stride;
+	uint32_t lane;
+	uint32_t need;
+	uint32_t base;
+	uint32_t sess = 0;
+	uint32_t i;
+	uint32_t j;
+	int rc;
+
+	if (out_ns == NULL || out_ops == NULL || out_batch == NULL)
+		return -EINVAL;
+	*out_ns = 0;
+	*out_ops = 0;
+	*out_batch = 0;
+	if (len < 32 || len > ZX_SEC_MAX_DATA_LEN || iters == 0)
+		return -EINVAL;
+	rc = zxsec_global_init();
+	if (rc != 0)
+		return rc;
+
+	if (batch == 0)
+		batch = 1;
+	if (batch > ZXSEC_BATCH_MAX)
+		batch = ZXSEC_BATCH_MAX;
+	stride = round_up(ZXSEC_AAD_RESERVE + len + ZXSEC_TAG_LEN, ZXSEC_OP_ALIGN);
+	if (stride * batch > g_zxsec.lane_bytes) {
+		batch = g_zxsec.lane_bytes / stride;
+		if (batch == 0)
+			return -E2BIG;
+	}
+	need = stride * batch;
+
+	for (i = 0; i < sizeof(key); i++)
+		key[i] = (uint8_t)(i + 1);
+	rc = zxsec_sess_alloc(ZX_SEC_ALG_AES_128_GCM, key, sizeof(key), &sess);
+	if (rc != 0)
+		return rc;
+
+	lane = zxsec_lane_index();
+	pthread_mutex_lock(&g_zxsec.lane[lane].lock);
+	base = lane_reserve(lane, need);
+
+	memset(ops, 0, sizeof(ops));
+	for (i = 0; i < batch; i++) {
+		uint32_t off = base + i * stride;
+
+		memset(g_zxsec.arena + off, (int)(0xa0 + i), stride);
+		ops[i].sess_id = sess;
+		ops[i].dir = ZX_SEC_DIR_ENCRYPT;
+		ops[i].tag_len = ZXSEC_TAG_LEN;
+		ops[i].aad_off = off;
+		ops[i].data_off = off + ZXSEC_AAD_RESERVE;
+		ops[i].payload_len = len;
+		for (j = 0; j < 12; j++)
+			ops[i].iv[j] = (uint8_t)(0x40 + j);
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (mode == 2) {
+		uint8_t *src = malloc(len);
+
+		if (src == NULL) {
+			pthread_mutex_unlock(&g_zxsec.lane[lane].lock);
+			(void)zxsec_sess_free(sess);
+			return -ENOMEM;
+		}
+		for (j = 0; j < iters; j++) {
+			for (i = 0; i < batch; i++) {
+				uint32_t off = base + i * stride + ZXSEC_AAD_RESERVE;
+
+				memcpy(g_zxsec.arena + off, src, len);
+				memcpy(src, g_zxsec.arena + off, len);
+			}
+		}
+		free(src);
+		rc = 0;
+	} else {
+		for (j = 0; j < iters; j++) {
+			if (mode == 0) {
+				for (i = 0; i < batch; i++) {
+					rc = zxsec_submit_batch_ioctl(&ops[i], 1);
+					if (rc != 0)
+						break;
+				}
+			} else {
+				rc = zxsec_submit_batch_ioctl(ops, batch);
+			}
+			if (rc != 0)
+				break;
+		}
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	pthread_mutex_unlock(&g_zxsec.lane[lane].lock);
+
+	if (rc == 0) {
+		*out_ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL +
+			  (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+		*out_ops = (uint64_t)iters * batch;
+		*out_batch = batch;
+	}
+	(void)zxsec_sess_free(sess);
+	return rc;
+}
+
 int zxsec_get_stats(struct zxsec_stats *out)
 {
 	int rc = zxsec_global_init();

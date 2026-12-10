@@ -66,6 +66,78 @@ impl BatchStats {
     }
 }
 
+/// One microbenchmark result, from `GET /zxsec/bench`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BenchResult {
+    /// Nanoseconds for the whole run.
+    pub ns: u64,
+    /// Operations completed in that run.
+    pub ops: u64,
+    /// Batch size actually used (the bridge may have shrunk it).
+    pub batch: u32,
+}
+
+impl BenchResult {
+    pub fn ns_per_op(&self) -> f64 {
+        if self.ops == 0 {
+            return 0.0;
+        }
+        self.ns as f64 / self.ops as f64
+    }
+
+    pub fn mb_per_s(&self, len: u32) -> f64 {
+        if self.ns == 0 {
+            return 0.0;
+        }
+        self.ops as f64 * len as f64 * 1e9 / self.ns as f64 / (1024.0 * 1024.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn zxsec_bench(
+        len: u32,
+        batch: u32,
+        iters: u32,
+        mode: u32,
+        out_ns: *mut u64,
+        out_ops: *mut u64,
+        out_batch: *mut u32,
+    ) -> i32;
+}
+
+/// Drives the device directly with synthetic records, bypassing the record
+/// layer. `mode` is 0 for one ioctl per op, 1 for true `SUBMIT_BATCH`, 2 for
+/// the arena copies alone.
+pub fn bench(len: u32, batch: u32, iters: u32, mode: u32) -> Result<BenchResult, i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = BenchResult::default();
+        // SAFETY: three valid out parameters, all written on success.
+        let rc = unsafe {
+            zxsec_bench(
+                len,
+                batch,
+                iters,
+                mode,
+                &mut out.ns,
+                &mut out.ops,
+                &mut out.batch,
+            )
+        };
+        if rc == 0 {
+            Ok(out)
+        } else {
+            Err(rc)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (len, batch, iters, mode);
+        Err(-38)
+    }
+}
+
 /// Submission counters for the `/zxsec` batch block.
 pub fn batch_stats() -> BatchStats {
     #[cfg(target_os = "linux")]

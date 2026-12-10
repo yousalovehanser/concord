@@ -57,6 +57,7 @@ impl Routes {
             (&Method::GET, ["logs"]) => self.logs(request).await,
             (&Method::GET, ["zxsec"]) => self.zxsec(),
             (&Method::POST, ["zxsec", "reset"]) => self.zxsec_reset(),
+            (&Method::GET, ["zxsec", "bench"]) => self.zxsec_bench(&request),
             (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest).await,
             (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
@@ -114,6 +115,48 @@ impl Routes {
     fn zxsec_reset(&self) -> Response<Body> {
         concord_zxsec::reset_telemetry();
         json(&json!({ "ok": true, "reset": true }))
+    }
+
+    /// `GET /zxsec/bench?len=15000&batch=8&iters=200&mode=1`
+    ///
+    /// Synthetic records straight onto the device, so the panel can show what
+    /// one ioctl costs at each record size instead of guessing from a live run.
+    fn zxsec_bench(&self, request: &Request<Incoming>) -> Response<Body> {
+        let len = query(request.uri(), "len")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(15000);
+        let batch = query(request.uri(), "batch")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1);
+        let iters = query(request.uri(), "iters")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(200);
+        let mode = query(request.uri(), "mode")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if !(32..=65280).contains(&len) || iters == 0 || iters > 100_000 || mode > 2 {
+            return bad_request();
+        }
+
+        match concord_zxsec::bench(len, batch, iters, mode) {
+            Ok(r) => json(&json!({
+                "ok": true,
+                "len": len,
+                "mode": mode,
+                "batch": r.batch,
+                "iters": iters,
+                "ops": r.ops,
+                "ns": r.ns,
+                "ns_per_op": r.ns_per_op(),
+                "us_per_op": r.ns_per_op() / 1000.0,
+                "mb_per_s": r.mb_per_s(len),
+            })),
+            Err(rc) => json(&json!({
+                "ok": false,
+                "errno": -rc,
+                "error": std::io::Error::from_raw_os_error(-rc).to_string(),
+            })),
+        }
     }
 
     /// `external-ui`: the bundle mihomo serves at `/ui`, read from the directory beside the
