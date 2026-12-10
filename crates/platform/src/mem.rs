@@ -131,6 +131,98 @@ fn parse_meminfo_available(meminfo: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+/// Total bytes the host exposes: the smaller of a finite cgroup limit and `MemTotal`. A cgroup
+/// left at `max` or absent falls through to `MemTotal`, which every Linux kernel writes.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn total_memory_in(
+    cgroup_root: &std::path::Path,
+    meminfo_path: &std::path::Path,
+) -> Option<u64> {
+    let host = std::fs::read_to_string(meminfo_path)
+        .ok()
+        .and_then(|text| parse_meminfo_total(&text));
+    let limit = CGROUP_LIMITS
+        .iter()
+        .find_map(|(limit_rel, _)| read_cgroup_limit(&cgroup_root.join(limit_rel)));
+    match (limit, host) {
+        (Some(limit), Some(host)) => Some(limit.min(host)),
+        (Some(limit), None) => Some(limit),
+        (None, host) => host,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Total memory this process may use before the kernel or a finite cgroup stops it, read the way
+/// `sing-box`'s adaptive `GOMEMLIMIT` sizing reads the machine (`runtime/debug.SetMemoryLimit`
+/// takes a plain figure; the build that publishes `1.14.8-zxsec.1` derives it from the host's
+/// total). Linux/Android take the smaller of `MemTotal` and a finite cgroup limit; other hosts
+/// report `None` because the adaptive budget is a Linux-only default here.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn total_memory() -> Option<u64> {
+    total_memory_in(
+        std::path::Path::new("/sys/fs/cgroup"),
+        std::path::Path::new("/proc/meminfo"),
+    )
+}
+
+#[cfg(windows)]
+pub fn total_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: all-zero is a valid `MEMORYSTATUSEX` and `dwLength` carries its exact size.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) != 0 {
+            Some(status.ullTotalPhys)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+pub fn total_memory() -> Option<u64> {
+    None
+}
+
+/// Memory budget a router-sized box can afford, keyed to total RAM exactly as the published
+/// `sing-box 1.14.8-zxsec.1` build sizes its adaptive `GOMEMLIMIT`:
+/// `128M->24MiB, 256M->36MiB, 512M->56MiB, 1G->96MiB`. Tiers are joined linearly so that
+/// installed sizes between them (a 416 MiB box, for instance) land between the published steps
+/// instead of snapping to the lower one, and anything above the last tier stays at 96 MiB.
+pub fn adaptive_memory_budget(total: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const TIERS: [(u64, u64); 4] = [
+        (128 * MIB, 24 * MIB),
+        (256 * MIB, 36 * MIB),
+        (512 * MIB, 56 * MIB),
+        (1024 * MIB, 96 * MIB),
+    ];
+    let (first_total, first_budget) = TIERS[0];
+    if total <= first_total {
+        return first_budget;
+    }
+    for pair in TIERS.windows(2) {
+        let (low_total, low_budget) = pair[0];
+        let (high_total, high_budget) = pair[1];
+        if total <= high_total {
+            let span = high_total - low_total;
+            let offset = total - low_total;
+            return low_budget + offset * (high_budget - low_budget) / span;
+        }
+    }
+    TIERS[3].1
+}
+
 /// Process physical memory footprint for memory-pressure decisions, matching
 /// `sing/common/memory` (`statm` RSS on Linux/Android, `TASK_VM_INFO.phys_footprint` on Apple,
 /// `WorkingSetSize` on Windows). Kept separate from [`resident_memory`] so `core.stats.rss`
@@ -365,6 +457,46 @@ pub fn disable_thp() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_budget_matches_the_published_sing_box_steps() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(adaptive_memory_budget(64 * MIB), 24 * MIB);
+        assert_eq!(adaptive_memory_budget(128 * MIB), 24 * MIB);
+        assert_eq!(adaptive_memory_budget(256 * MIB), 36 * MIB);
+        assert_eq!(adaptive_memory_budget(512 * MIB), 56 * MIB);
+        assert_eq!(adaptive_memory_budget(1024 * MIB), 96 * MIB);
+        assert_eq!(adaptive_memory_budget(2048 * MIB), 96 * MIB);
+        // Linear between tiers: 416 MiB sits halfway, so halfway between 36 and 56 MiB.
+        assert_eq!(adaptive_memory_budget(416 * MIB), 36 * MIB + 20 * MIB * 160 / 256);
+        assert!(adaptive_memory_budget(400 * MIB) < adaptive_memory_budget(500 * MIB));
+    }
+
+    #[test]
+    fn total_memory_takes_the_smaller_of_mem_total_and_a_finite_cgroup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cg = dir.path().join("cgroup");
+        std::fs::create_dir_all(&cg).unwrap();
+        let meminfo = dir.path().join("meminfo");
+        std::fs::write(
+            &meminfo,
+            "MemTotal:       416060 kB\nMemAvailable:   259012 kB\n",
+        )
+        .unwrap();
+
+        // A cgroup left at `max` means the host's MemTotal is the ceiling.
+        std::fs::write(cg.join("memory.max"), "max\n").unwrap();
+        assert_eq!(total_memory_in(&cg, &meminfo), Some(416060 * 1024));
+
+        // A finite cgroup below MemTotal wins; one above it leaves MemTotal in charge.
+        std::fs::write(cg.join("memory.max"), format!("{}\n", 256 * 1024 * 1024)).unwrap();
+        assert_eq!(total_memory_in(&cg, &meminfo), Some(256 * 1024 * 1024));
+        std::fs::write(cg.join("memory.max"), format!("{}\n", 4096u64 * 1024 * 1024)).unwrap();
+        assert_eq!(total_memory_in(&cg, &meminfo), Some(416060 * 1024));
+
+        assert_eq!(total_memory_in(&cg, &dir.path().join("missing")), Some(4096 * 1024 * 1024));
+        assert_eq!(parse_meminfo_total("MemAvailable: 8 kB\n"), None);
+    }
 
     #[test]
     fn rss_is_read_from_the_status_file() {
