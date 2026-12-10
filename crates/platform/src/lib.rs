@@ -15,9 +15,9 @@ pub mod ktls;
 mod limits;
 mod mem;
 pub mod mmap;
-pub mod npu_tun;
 mod native;
 mod netinfo;
+pub mod npu_tun;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod nosplice;
 mod observer;
@@ -58,8 +58,8 @@ pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
 pub use mem::{
-    available_memory, disable_thp, process_memory_footprint, release_free_memory, resident_memory,
-    total_memory,
+    adaptive_memory_budget, available_memory, disable_thp, process_memory_footprint,
+    release_free_memory, resident_memory, total_memory,
 };
 pub use native::NativePlatform;
 pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
