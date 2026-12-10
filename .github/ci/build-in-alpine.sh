@@ -46,8 +46,12 @@ cp /usr/lib/libstdc++.a /opt/slib/
 ls -l /opt/slib
 
 export RUSTFLAGS="-C target-feature=-crt-static -L/opt/slib"
-echo "--- building ---"
-cargo build --release --locked -p concord-desktop
+echo "--- building (jemalloc low-RSS variant = concord-cc) ---"
+# --features jemalloc: musl malloc 的 free 页面永远留在堆里，RSS 不回落；
+# jemalloc 版本带 narenas/dirty_decay 低驻留默认（见 bins/desktop/src/main.rs 的
+# _rjem_malloc_conf），并且让 concord_platform::release_free_memory() 在 musl
+# 上真正生效（arena.4096.purge）。热路径靠 tcache/arena 内 bin，不额外拷贝。
+cargo build --release --locked -p concord-desktop --features jemalloc
 
 echo "--- stage runtime libs ---"
 # 兜底：无论静态化有没有成功，都把 musl 版运行库放到产物旁边一起发。
