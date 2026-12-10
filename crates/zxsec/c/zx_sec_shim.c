@@ -654,6 +654,155 @@ static int zxsec_aead(uint8_t dir, uint32_t sess, const uint8_t *nonce,
 	return rc;
 }
 
+/* One record of a multi-op submission; layout is mirrored in src/lib.rs. */
+struct zxsec_op_rec {
+	uint32_t sess_id;
+	uint8_t dir;
+	uint8_t _pad[3];
+	uint32_t len;
+	uint16_t aad_len;
+	uint16_t _pad2;
+	uint64_t aad_ptr;
+	uint64_t buf_ptr;
+	uint64_t tag_ptr;
+	uint8_t iv[16];
+	int32_t rc;
+	uint32_t _pad3;
+};
+
+/* Multi-op submission: every record is staged into one lane reservation and the
+ * whole set goes down in a single SUBMIT_BATCH ioctl.
+ *
+ * This is the only way batching can pay here. zxsec_submit()'s Leader/Follower
+ * micro-batcher needs two threads inside the device window at once, but an op
+ * holds its lane lock from reserve to copy-back (the arena region must stay
+ * stable while the device reads it), so a second caller on the same lane cannot
+ * arrive. Coalescing has to be asked for explicitly by a caller that already
+ * owns several records: a VMess frame's body plus its authenticated length, or
+ * a burst of QUIC packets.
+ *
+ * Records may carry different sessions -- the descriptor holds one sess_id per
+ * op. If the set does not fit a single lane the call degrades to one ioctl per
+ * record instead of failing.
+ */
+int zxsec_aead_batch(struct zxsec_op_rec *recs, uint32_t count)
+{
+	struct zx_sec_op ops[ZXSEC_BATCH_MAX];
+	uint32_t off[ZXSEC_BATCH_MAX];
+	uint32_t need[ZXSEC_BATCH_MAX];
+	uint32_t total = 0;
+	uint32_t base;
+	uint32_t lane;
+	uint32_t i;
+	int rc;
+
+	if (recs == NULL || count == 0)
+		return -EINVAL;
+	if (count > ZXSEC_BATCH_MAX)
+		return -E2BIG;
+	for (i = 0; i < count; i++) {
+		struct zxsec_op_rec *r = &recs[i];
+
+		r->rc = 0;
+		if (r->buf_ptr == 0 || r->tag_ptr == 0)
+			return -EINVAL;
+		if (r->aad_len > ZXSEC_AAD_RESERVE ||
+		    r->len > ZX_SEC_MAX_DATA_LEN - ZXSEC_TAG_LEN)
+			return -EMSGSIZE;
+		if (r->aad_len > 0 && r->aad_ptr == 0)
+			return -EINVAL;
+		need[i] = round_up(ZXSEC_AAD_RESERVE + r->len + ZXSEC_TAG_LEN,
+				   ZXSEC_OP_ALIGN);
+		total += need[i];
+	}
+
+	rc = zxsec_global_init();
+	if (rc != 0)
+		return rc;
+
+	/* One record, or more than a lane can hold: no batching to be had. */
+	if (count == 1 || total > g_zxsec.lane_bytes) {
+		for (i = 0; i < count; i++) {
+			struct zxsec_op_rec *r = &recs[i];
+
+			r->rc = zxsec_aead(r->dir, r->sess_id, r->iv,
+					   (const uint8_t *)(uintptr_t)r->aad_ptr,
+					   r->aad_len,
+					   (uint8_t *)(uintptr_t)r->buf_ptr, r->len,
+					   (uint8_t *)(uintptr_t)r->tag_ptr);
+			if (r->rc != 0)
+				return r->rc;
+		}
+		return 0;
+	}
+
+	lane = zxsec_lane_index();
+	pthread_mutex_lock(&g_zxsec.lane[lane].lock);
+	base = lane_reserve(lane, total);
+
+	memset(ops, 0, sizeof(ops));
+	for (i = 0; i < count; i++) {
+		struct zxsec_op_rec *r = &recs[i];
+		struct zx_sec_op *op = &ops[i];
+		uint8_t *buf = (uint8_t *)(uintptr_t)r->buf_ptr;
+		uint8_t *tag = (uint8_t *)(uintptr_t)r->tag_ptr;
+
+		off[i] = (i == 0) ? base : off[i - 1] + need[i - 1];
+		op->sess_id = r->sess_id;
+		op->dir = r->dir;
+		op->tag_len = ZXSEC_TAG_LEN;
+		op->aad_len = r->aad_len;
+		op->aad_off = off[i];
+		op->data_off = off[i] + ZXSEC_AAD_RESERVE;
+		op->payload_len = r->len;
+		memcpy(op->iv, r->iv, 12);
+
+		if (r->aad_len > 0)
+			memcpy(g_zxsec.arena + op->aad_off,
+			       (const uint8_t *)(uintptr_t)r->aad_ptr, r->aad_len);
+		memcpy(g_zxsec.arena + op->data_off, buf, r->len);
+		if (r->dir == ZX_SEC_DIR_DECRYPT)
+			memcpy(g_zxsec.arena + op->data_off + r->len, tag,
+			       ZXSEC_TAG_LEN);
+	}
+
+	__atomic_fetch_add(&g_zxsec.batch.ioctls, 1ULL, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g_zxsec.batch.ops, (uint64_t)count, __ATOMIC_RELAXED);
+
+	rc = zxsec_submit_batch_ioctl(ops, count);
+	if (rc == 0) {
+		for (i = 0; i < count; i++) {
+			struct zxsec_op_rec *r = &recs[i];
+
+			if (ops[i].status != 0) {
+				r->rc = ops[i].status;
+				continue;
+			}
+			memcpy((uint8_t *)(uintptr_t)r->buf_ptr,
+			       g_zxsec.arena + ops[i].data_off, r->len);
+			if (r->dir == ZX_SEC_DIR_ENCRYPT)
+				memcpy((uint8_t *)(uintptr_t)r->tag_ptr,
+				       g_zxsec.arena + ops[i].data_off + r->len,
+				       ZXSEC_TAG_LEN);
+		}
+	}
+
+	if (g_zxsec.scrub) {
+		for (i = 0; i < count; i++)
+			memset(g_zxsec.arena + off[i], 0, need[i]);
+	}
+
+	pthread_mutex_unlock(&g_zxsec.lane[lane].lock);
+
+	if (rc != 0)
+		return rc;
+	for (i = 0; i < count; i++) {
+		if (recs[i].rc != 0)
+			return recs[i].rc;
+	}
+	return 0;
+}
+
 int zxsec_aead_seal(uint32_t sess, const uint8_t *nonce,
 		    const uint8_t *aad, size_t aad_len,
 		    uint8_t *buf, size_t len, uint8_t *tag)

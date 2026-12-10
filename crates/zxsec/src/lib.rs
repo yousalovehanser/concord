@@ -138,6 +138,121 @@ pub fn bench(len: u32, batch: u32, iters: u32, mode: u32) -> Result<BenchResult,
     }
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn zxsec_aead_batch(recs: *mut BatchRec, count: u32) -> i32;
+}
+
+/// One record of a multi-op submission; mirrors `struct zxsec_op_rec`.
+#[repr(C)]
+struct BatchRec {
+    sess_id: u32,
+    dir: u8,
+    _pad: [u8; 3],
+    len: u32,
+    aad_len: u16,
+    _pad2: u16,
+    aad_ptr: u64,
+    buf_ptr: u64,
+    tag_ptr: u64,
+    iv: [u8; 16],
+    rc: i32,
+    _pad3: u32,
+}
+
+/// One AEAD operation to be submitted together with its neighbours.
+///
+/// The slice is borrowed, not moved: the bridge copies each `buf` into the
+/// arena, runs the device, then copies the result back into the same slice and
+/// writes `tag`.
+pub struct BatchItem<'a> {
+    pub session: &'a Session,
+    /// `true` seals, `false` opens.
+    pub encrypt: bool,
+    pub nonce: [u8; 12],
+    pub aad: &'a [u8],
+    pub buf: &'a mut [u8],
+    pub tag: [u8; 16],
+}
+
+/// Largest set the bridge accepts in one `SUBMIT_BATCH`.
+pub const MAX_BATCH: usize = 64;
+
+/// Seals or opens every item in **one** `SUBMIT_BATCH` ioctl.
+///
+/// Batching only pays when one caller already owns several records -- the
+/// per-lane lock means independent callers never meet inside the device
+/// window, so a caller has to hand over the whole set at once. This is what
+/// makes it usable from a single-threaded record layer.
+pub fn seal_batch(items: &mut [BatchItem<'_>]) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items.len() > MAX_BATCH {
+            return Err(Error::TooLarge);
+        }
+        let mut recs: Vec<BatchRec> = Vec::with_capacity(items.len());
+        for item in items.iter_mut() {
+            if item.aad.len() > 128 || item.buf.len() > 65_280 - 16 {
+                return Err(Error::TooLarge);
+            }
+            recs.push(BatchRec {
+                sess_id: item.session.id,
+                dir: if item.encrypt { 0 } else { 1 },
+                _pad: [0; 3],
+                len: item.buf.len() as u32,
+                aad_len: item.aad.len() as u16,
+                _pad2: 0,
+                aad_ptr: item.aad.as_ptr() as u64,
+                buf_ptr: item.buf.as_mut_ptr() as u64,
+                tag_ptr: item.tag.as_mut_ptr() as u64,
+                iv: {
+                    let mut iv = [0u8; 16];
+                    iv[..12].copy_from_slice(&item.nonce);
+                    iv
+                },
+                rc: 0,
+                _pad3: 0,
+            });
+        }
+        // SAFETY: `recs` is a valid array of `items.len()` records, and every
+        // pointer in it refers to a live slice the borrow keeps alive. The
+        // bridge writes the tag in place through `tag_ptr`, so no copy back is
+        // needed here.
+        let rc = unsafe { zxsec_aead_batch(recs.as_mut_ptr(), recs.len() as u32) };
+        decode(rc)?;
+        for (item, rec) in items.iter_mut().zip(recs.iter()) {
+            let len = rec.len as u64;
+            match (item.session.algorithm, item.encrypt) {
+                (Algorithm::Aes128Gcm, true) => {
+                    T.aes128_tx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes128_tx_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+                (Algorithm::Aes128Gcm, false) => {
+                    T.aes128_rx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes128_rx_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+                (Algorithm::Aes256Gcm, true) => {
+                    T.aes256_tx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes256_tx_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+                (Algorithm::Aes256Gcm, false) => {
+                    T.aes256_rx_ops.fetch_add(1, Ordering::Relaxed);
+                    T.aes256_rx_bytes.fetch_add(len, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = items;
+        Err(Error::Unavailable)
+    }
+}
+
 /// Submission counters for the `/zxsec` batch block.
 pub fn batch_stats() -> BatchStats {
     #[cfg(target_os = "linux")]

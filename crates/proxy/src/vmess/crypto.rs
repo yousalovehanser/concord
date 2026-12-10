@@ -2,7 +2,7 @@ use std::io;
 use std::ops::Range;
 
 use aws_lc_rs::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
-use concord_zxsec::{Algorithm as SecAlgorithm, Session as SecSession};
+use concord_zxsec::{Algorithm as SecAlgorithm, BatchItem, Session as SecSession};
 use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use concord_common::stream_buffer::{BufferRequirements, StreamBuffer};
 use md5::{Digest as _, Md5};
@@ -249,6 +249,57 @@ impl Aead {
     }
 }
 
+/// Seals one VMess frame's body and its authenticated-length field.
+///
+/// Both are AES-GCM under different keys with independent counters, and the length field's plaintext
+/// is known before the body is sealed (`payload + padding`), so there is nothing forcing them apart.
+/// Handing them to the device as one `SUBMIT_BATCH` cuts one ioctl per record: the per-lane lock in
+/// the shim means independent callers can never coalesce, so the batching has to be asked for here.
+/// When either side is in software the call degrades to two ordinary seals.
+fn seal_pair(
+    data: &mut Aead,
+    data_nonce: [u8; 12],
+    body: &mut [u8],
+    length: &mut Aead,
+    len_nonce: [u8; 12],
+    field: &mut [u8],
+) -> io::Result<([u8; 16], [u8; 16])> {
+    if let (Aead::Hw(data_session), Aead::Hw(length_session)) = (&*data, &*length) {
+        let batched = {
+            let mut items = [
+                BatchItem {
+                    session: data_session,
+                    encrypt: true,
+                    nonce: data_nonce,
+                    aad: &[],
+                    buf: body,
+                    tag: [0u8; 16],
+                },
+                BatchItem {
+                    session: length_session,
+                    encrypt: true,
+                    nonce: len_nonce,
+                    aad: &[],
+                    buf: field,
+                    tag: [0u8; 16],
+                },
+            ];
+            match concord_zxsec::seal_batch(&mut items) {
+                Ok(()) => Some((items[0].tag, items[1].tag)),
+                // A refused batch must not fail the connection: drop to the
+                // one-op-per-record path below and let the telemetry show it.
+                Err(_) => None,
+            }
+        };
+        if let Some(tags) = batched {
+            return Ok(tags);
+        }
+    }
+    let body_tag = data.seal(data_nonce, &[], body)?;
+    let len_tag = length.seal(len_nonce, &[], field)?;
+    Ok((body_tag, len_tag))
+}
+
 fn base_nonce(iv: &[u8; 16]) -> [u8; 12] {
     let mut out = [0u8; 12];
     out.iter_mut()
@@ -332,11 +383,6 @@ impl LengthAead {
         nonce
     }
 
-    fn seal(&mut self, plain: &mut [u8]) -> io::Result<[u8; 16]> {
-        let nonce = self.next_nonce();
-        self.key.seal(nonce, &[], plain)
-    }
-
     fn open(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
         let nonce = self.next_nonce();
         self.key.open(nonce, &[], sealed)
@@ -365,11 +411,6 @@ impl DataAead {
         }
         self.count = self.count.wrapping_add(1);
         nonce
-    }
-
-    fn seal(&mut self, plain: &mut [u8]) -> io::Result<[u8; 16]> {
-        let nonce = self.next_nonce();
-        self.key.seal(nonce, &[], plain)
     }
 
     fn open(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
@@ -444,22 +485,53 @@ impl BodyEncoder {
             .data
             .as_mut()
             .ok_or_else(|| invalid_data("not an AEAD body"))?;
-        let tag = data.seal(buffer.as_mut_slice())?;
+
+        if let Some(length) = self.length.as_mut() {
+            // The authenticated length covers `payload + padding`: the only thing the device adds is
+            // the body tag, so this value is known before the body is sealed, which is what lets both
+            // AEADs travel in one submission.
+            let payload_len = buffer.len();
+            let field_len = 2 + OVERHEAD;
+            let value = u16::try_from(payload_len + padding)
+                .map_err(|_| invalid_data("chunk too long"))?;
+            buffer.prepend(field_len)?[..2].copy_from_slice(&value.to_be_bytes());
+
+            let data_nonce = data.next_nonce();
+            let len_nonce = length.next_nonce();
+            let (body_tag, len_tag) = {
+                let slice = buffer.as_mut_slice();
+                let (head, tail) = slice.split_at_mut(field_len);
+                let plain = head.get_mut(..2).ok_or_else(|| invalid_data("buffer"))?;
+                let body = tail
+                    .get_mut(..payload_len)
+                    .ok_or_else(|| invalid_data("buffer"))?;
+                seal_pair(
+                    &mut data.key,
+                    data_nonce,
+                    body,
+                    &mut length.key,
+                    len_nonce,
+                    plain,
+                )?
+            };
+
+            buffer.append(OVERHEAD)?.copy_from_slice(&body_tag);
+            rand::rng().fill(buffer.append(padding)?);
+            buffer
+                .as_mut_slice()
+                .get_mut(2..field_len)
+                .ok_or_else(|| invalid_data("buffer"))?
+                .copy_from_slice(&len_tag);
+            return Ok(());
+        }
+
+        let data_nonce = data.next_nonce();
+        let tag = data.key.seal(data_nonce, &[], buffer.as_mut_slice())?;
         buffer.append(OVERHEAD)?.copy_from_slice(&tag);
         rand::rng().fill(buffer.append(padding)?);
         let total = buffer.len();
-        if let Some(length) = self.length.as_mut() {
-            let value =
-                u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let field = buffer.prepend(2 + OVERHEAD)?;
-            let (plain, tag_room) = field.split_at_mut(2);
-            plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length.seal(plain)?;
-            tag_room.copy_from_slice(&tag);
-        } else {
-            let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
-            buffer.prepend(2)?.copy_from_slice(&value.to_be_bytes());
-        }
+        let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
+        buffer.prepend(2)?.copy_from_slice(&value.to_be_bytes());
         Ok(())
     }
 
@@ -474,14 +546,15 @@ impl BodyEncoder {
     }
 
     fn frame(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        if self.length.is_some() {
+            return self.frame_authenticated(payload, out);
+        }
         let start = out.len();
-        let authenticated = self.length.is_some();
         let (padding, mask) = match self.shake.as_mut() {
             Some(shake) => (shake.padding(), shake.mask()),
             None => (0, 0),
         };
-        let length_field = if authenticated { 2 + OVERHEAD } else { 2 };
-        out.resize(start + length_field, 0);
+        out.resize(start + 2, 0);
         let body_start = out.len();
         if self.security == Security::Legacy {
             out.extend_from_slice(&fnv1a(payload).to_be_bytes());
@@ -492,7 +565,8 @@ impl BodyEncoder {
             let region = out
                 .get_mut(payload_start..)
                 .ok_or_else(|| invalid_data("buffer"))?;
-            let tag = data.seal(region)?;
+            let nonce = data.next_nonce();
+            let tag = data.key.seal(nonce, &[], region)?;
             out.extend_from_slice(&tag);
         }
         let sealed = out.len() - body_start;
@@ -502,23 +576,55 @@ impl BodyEncoder {
             rand::rng().fill(pad);
         }
         let total = sealed + padding;
-        if let Some(length) = self.length.as_mut() {
-            let value =
-                u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let field = out
-                .get_mut(start..body_start)
+        let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
+        let field = out
+            .get_mut(start..body_start)
+            .ok_or_else(|| invalid_data("buffer"))?;
+        field.copy_from_slice(&value.to_be_bytes());
+        Ok(())
+    }
+
+    /// Authenticated-length frame. The length covers `payload + padding`, and the body tag is the
+    /// only device-produced input to it, so the body and the length field are submitted together as
+    /// one batch -- one ioctl per record instead of two.
+    fn frame_authenticated(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let (padding, _mask) = match self.shake.as_mut() {
+            Some(shake) => (shake.padding(), shake.mask()),
+            None => (0, 0),
+        };
+        let start = out.len();
+        let field_len = 2 + OVERHEAD;
+        let value = u16::try_from(payload.len() + padding)
+            .map_err(|_| invalid_data("chunk too long"))?;
+        out.resize(start + field_len + payload.len(), 0);
+        out[start..start + 2].copy_from_slice(&value.to_be_bytes());
+        out[start + field_len..].copy_from_slice(payload);
+
+        let data = self
+            .data
+            .as_mut()
+            .ok_or_else(|| invalid_data("not an AEAD body"))?;
+        let length = self
+            .length
+            .as_mut()
+            .ok_or_else(|| invalid_data("no length AEAD"))?;
+        let data_nonce = data.next_nonce();
+        let len_nonce = length.next_nonce();
+        let (body_tag, len_tag) = {
+            let (head, tail) = out.split_at_mut(start + field_len);
+            let plain = head
+                .get_mut(start..start + 2)
                 .ok_or_else(|| invalid_data("buffer"))?;
-            let (plain, tag_room) = field.split_at_mut(2);
-            plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length.seal(plain)?;
-            tag_room.copy_from_slice(&tag);
-        } else {
-            let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
-            let field = out
-                .get_mut(start..body_start)
+            let body = tail
+                .get_mut(..payload.len())
                 .ok_or_else(|| invalid_data("buffer"))?;
-            field.copy_from_slice(&value.to_be_bytes());
-        }
+            seal_pair(&mut data.key, data_nonce, body, &mut length.key, len_nonce, plain)?
+        };
+        out.extend_from_slice(&body_tag);
+        let pad_at = out.len();
+        out.resize(pad_at + padding, 0);
+        rand::rng().fill(&mut out[pad_at..]);
+        out[start + 2..start + field_len].copy_from_slice(&len_tag);
         Ok(())
     }
 }
