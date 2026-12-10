@@ -2,6 +2,7 @@ use std::io;
 use std::ops::Range;
 
 use aws_lc_rs::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use concord_zxsec::{Algorithm as SecAlgorithm, Session as SecSession};
 use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use concord_common::stream_buffer::{BufferRequirements, StreamBuffer};
 use md5::{Digest as _, Md5};
@@ -170,12 +171,82 @@ pub(super) fn gcm(key: &[u8]) -> io::Result<LessSafeKey> {
     aead(Security::Aes128Gcm, key)
 }
 
-fn nonce12(base: &[u8; 12], count: u16) -> Nonce {
-    let mut bytes = *base;
-    if let Some(head) = bytes.first_chunk_mut::<2>() {
-        *head = count.to_be_bytes();
+/// AES-128-GCM, either in software or on the ZX279133 SEC.
+///
+/// Only the body (and the length field of an AEAD chunked body) is upgraded here: those are the
+/// per-chunk seals of a live TCP stream, which is where the megabytes are. The header one-shots in
+/// [`super::one_shot`] stay in software on purpose -- they run once per connection on a few dozen
+/// bytes, so a SEC session allocation would cost more than the cipher it replaces.
+pub(super) enum Aead {
+    Soft(LessSafeKey),
+    Hw(SecSession),
+}
+
+impl Aead {
+    fn new(security: Security, key: &[u8]) -> io::Result<Self> {
+        let soft = |security: Security| aead(security, key).map(Self::Soft);
+        if security != Security::Aes128Gcm || key.len() != 16 {
+            return soft(security);
+        }
+        // A session allocation is one ioctl. The device is absent on every other host and is
+        // disabled by `CONCORD_ZXSEC=0`; all 256 sessions can also be taken, which the shim reports
+        // as ENOSPC. None of that may fail the connection, so each of those falls back to software
+        // and the zxsec telemetry keeps the count of what happened.
+        match SecSession::new(SecAlgorithm::Aes128Gcm, key) {
+            Ok(session) => Ok(Self::Hw(session)),
+            Err(_) => soft(security),
+        }
     }
-    Nonce::assume_unique_for_key(bytes)
+
+    /// Seals `buf` in place and returns the tag, matching
+    /// `seal_in_place_separate_tag`'s shape so the call sites stay the same.
+    fn seal(&mut self, nonce: [u8; 12], aad: &[u8], buf: &mut [u8]) -> io::Result<[u8; 16]> {
+        match self {
+            Self::Soft(cipher) => cipher
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    buf,
+                )
+                .map(|tag| {
+                    let mut out = [0u8; 16];
+                    out.copy_from_slice(tag.as_ref());
+                    out
+                })
+                .map_err(|_| invalid_data("seal failed")),
+            Self::Hw(session) => {
+                let mut tag = [0u8; 16];
+                session
+                    .seal(&nonce, aad, buf, &mut tag)
+                    .map_err(|_| invalid_data("seal failed"))?;
+                Ok(tag)
+            }
+        }
+    }
+
+    /// Opens `sealed` (ciphertext followed by its 16-byte tag) in place and returns the plaintext
+    /// length.
+    fn open(&mut self, nonce: [u8; 12], aad: &[u8], sealed: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Soft(cipher) => cipher
+                .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), sealed)
+                .map(|plain| plain.len())
+                .map_err(|_| invalid_data("vmess chunk authentication failed")),
+            Self::Hw(session) => {
+                let split = sealed
+                    .len()
+                    .checked_sub(16)
+                    .ok_or_else(|| invalid_data("bad chunk"))?;
+                let (body, tag) = sealed.split_at_mut(split);
+                let mut tag_bytes = [0u8; 16];
+                tag_bytes.copy_from_slice(tag);
+                session
+                    .open(&nonce, aad, body, &tag_bytes)
+                    .map_err(|_| invalid_data("vmess chunk authentication failed"))?;
+                Ok(split)
+            }
+        }
+    }
 }
 
 fn base_nonce(iv: &[u8; 16]) -> [u8; 12] {
@@ -236,7 +307,7 @@ impl Shake {
 }
 
 struct LengthAead {
-    key: LessSafeKey,
+    key: Aead,
     nonce: [u8; 12],
     count: u16,
 }
@@ -244,7 +315,7 @@ struct LengthAead {
 impl LengthAead {
     fn new(security: Security, request: &Request) -> io::Result<Self> {
         let derived = kdf(&request.key, "auth_len", &[]);
-        let key = aead(security, derived.get(..16).unwrap_or_default())?;
+        let key = Aead::new(security, derived.get(..16).unwrap_or_default())?;
         Ok(LengthAead {
             key,
             nonce: base_nonce(&request.nonce),
@@ -252,15 +323,28 @@ impl LengthAead {
         })
     }
 
-    fn next_nonce(&mut self) -> Nonce {
-        let nonce = nonce12(&self.nonce, self.count);
+    fn next_nonce(&mut self) -> [u8; 12] {
+        let mut nonce = self.nonce;
+        if let Some(head) = nonce.first_chunk_mut::<2>() {
+            *head = self.count.to_be_bytes();
+        }
         self.count = self.count.wrapping_add(1);
         nonce
+    }
+
+    fn seal(&mut self, plain: &mut [u8]) -> io::Result<[u8; 16]> {
+        let nonce = self.next_nonce();
+        self.key.seal(nonce, &[], plain)
+    }
+
+    fn open(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
+        let nonce = self.next_nonce();
+        self.key.open(nonce, &[], sealed)
     }
 }
 
 struct DataAead {
-    key: LessSafeKey,
+    key: Aead,
     nonce: [u8; 12],
     count: u16,
 }
@@ -268,16 +352,29 @@ struct DataAead {
 impl DataAead {
     fn new(security: Security, key: &[u8; 16], iv: &[u8; 16]) -> io::Result<Self> {
         Ok(DataAead {
-            key: aead(security, key)?,
+            key: Aead::new(security, key)?,
             nonce: base_nonce(iv),
             count: 0,
         })
     }
 
-    fn next_nonce(&mut self) -> Nonce {
-        let nonce = nonce12(&self.nonce, self.count);
+    fn next_nonce(&mut self) -> [u8; 12] {
+        let mut nonce = self.nonce;
+        if let Some(head) = nonce.first_chunk_mut::<2>() {
+            *head = self.count.to_be_bytes();
+        }
         self.count = self.count.wrapping_add(1);
         nonce
+    }
+
+    fn seal(&mut self, plain: &mut [u8]) -> io::Result<[u8; 16]> {
+        let nonce = self.next_nonce();
+        self.key.seal(nonce, &[], plain)
+    }
+
+    fn open(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
+        let nonce = self.next_nonce();
+        self.key.open(nonce, &[], sealed)
     }
 }
 
@@ -347,26 +444,18 @@ impl BodyEncoder {
             .data
             .as_mut()
             .ok_or_else(|| invalid_data("not an AEAD body"))?;
-        let nonce = data.next_nonce();
-        let tag = data
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::empty(), buffer.as_mut_slice())
-            .map_err(|_| invalid_data("seal failed"))?;
-        buffer.append(OVERHEAD)?.copy_from_slice(tag.as_ref());
+        let tag = data.seal(buffer.as_mut_slice())?;
+        buffer.append(OVERHEAD)?.copy_from_slice(&tag);
         rand::rng().fill(buffer.append(padding)?);
         let total = buffer.len();
         if let Some(length) = self.length.as_mut() {
             let value =
                 u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let nonce = length.next_nonce();
             let field = buffer.prepend(2 + OVERHEAD)?;
             let (plain, tag_room) = field.split_at_mut(2);
             plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
-                .map_err(|_| invalid_data("seal failed"))?;
-            tag_room.copy_from_slice(tag.as_ref());
+            let tag = length.seal(plain)?;
+            tag_room.copy_from_slice(&tag);
         } else {
             let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
             buffer.prepend(2)?.copy_from_slice(&value.to_be_bytes());
@@ -400,15 +489,11 @@ impl BodyEncoder {
         let payload_start = out.len();
         out.extend_from_slice(payload);
         if let Some(data) = self.data.as_mut() {
-            let nonce = data.next_nonce();
             let region = out
                 .get_mut(payload_start..)
                 .ok_or_else(|| invalid_data("buffer"))?;
-            let tag = data
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), region)
-                .map_err(|_| invalid_data("seal failed"))?;
-            out.extend_from_slice(tag.as_ref());
+            let tag = data.seal(region)?;
+            out.extend_from_slice(&tag);
         }
         let sealed = out.len() - body_start;
         let pad_at = out.len();
@@ -420,17 +505,13 @@ impl BodyEncoder {
         if let Some(length) = self.length.as_mut() {
             let value =
                 u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let nonce = length.next_nonce();
             let field = out
                 .get_mut(start..body_start)
                 .ok_or_else(|| invalid_data("buffer"))?;
             let (plain, tag_room) = field.split_at_mut(2);
             plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
-                .map_err(|_| invalid_data("seal failed"))?;
-            tag_room.copy_from_slice(tag.as_ref());
+            let tag = length.seal(plain)?;
+            tag_room.copy_from_slice(&tag);
         } else {
             let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
             let field = out
@@ -496,14 +577,12 @@ impl BodyDecoder {
 
     pub(crate) fn parse_length(&mut self, field: &mut [u8]) -> io::Result<Frame> {
         let (sealed_and_padding, padding) = if let Some(length) = self.length.as_mut() {
-            let nonce = length.next_nonce();
-            let plain = length
-                .key
-                .open_in_place(nonce, Aad::empty(), field)
+            length
+                .open(field)
                 .map_err(|_| invalid_data("bad length chunk"))?;
-            let value = plain
-                .first_chunk::<2>()
-                .copied()
+            let value = field
+                .get(..2)
+                .and_then(|head| head.first_chunk::<2>().copied())
                 .ok_or_else(|| invalid_data("bad length chunk"))?;
             let padding = self.shake.as_mut().map_or(0, Shake::padding);
             (usize::from(u16::from_be_bytes(value)) + OVERHEAD, padding)
@@ -528,12 +607,7 @@ impl BodyDecoder {
     pub(crate) fn open(&mut self, sealed: &mut [u8]) -> io::Result<Chunk> {
         let len = sealed.len();
         if let Some(data) = self.data.as_mut() {
-            let nonce = data.next_nonce();
-            let plain = data
-                .key
-                .open_in_place(nonce, Aad::empty(), sealed)
-                .map_err(|_| invalid_data("vmess chunk authentication failed"))?
-                .len();
+            let plain = data.open(sealed)?;
             return Ok(if plain == 0 {
                 Chunk::End
             } else {

@@ -1388,6 +1388,7 @@ dependencies = [
  "concord-test-support",
  "concord-tls",
  "concord-transport",
+ "concord-zxsec",
  "crc32fast",
  "flate2",
  "futures-util",
