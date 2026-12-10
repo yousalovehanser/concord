@@ -50,6 +50,9 @@ echo "--- building ---"
 # --features jemalloc：用 tikv-jemalloc 替换 musl 默认分配器，并套用源码里的
 # 低 RSS 预设（narenas:1, dirty_decay_ms:0, muzzy_decay_ms:0, tcache:false）。
 # 目的是让空闲页尽快归还内核，缓解小内存路由的 RSS 上涨；不改变任何转发路径。
+# aarch64 下 jemalloc 的 configure 默认 LG_PAGE=16（64 KiB 页），而 OpenWrt 内核是
+# 4 KiB 页：pages_boot 失败让第一次分配返回 NULL，进程直接 abort。必须钉成 12。
+export JEMALLOC_SYS_WITH_LG_PAGE=12
 cargo build --release --locked -p concord-desktop --features jemalloc
 
 echo "--- stage runtime libs ---"
