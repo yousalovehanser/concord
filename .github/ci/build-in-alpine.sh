@@ -47,7 +47,10 @@ ls -l /opt/slib
 
 export RUSTFLAGS="-C target-feature=-crt-static -L/opt/slib"
 echo "--- building ---"
-cargo build --release --locked -p concord-desktop
+# --features jemalloc：用 tikv-jemalloc 替换 musl 默认分配器，并套用源码里的
+# 低 RSS 预设（narenas:1, dirty_decay_ms:0, muzzy_decay_ms:0, tcache:false）。
+# 目的是让空闲页尽快归还内核，缓解小内存路由的 RSS 上涨；不改变任何转发路径。
+cargo build --release --locked -p concord-desktop --features jemalloc
 
 echo "--- stage runtime libs ---"
 # 兜底：无论静态化有没有成功，都把 musl 版运行库放到产物旁边一起发。
