@@ -335,6 +335,12 @@ impl TunDevice {
         #[cfg(target_os = "linux")]
         {
             tun.offload.queues = queues;
+            // ZX279133: the NPU accelerates only the interface it was told about, and every
+            // config apply rebuilds the device, so the hand-off runs again here. Best effort:
+            // `sync_device` logs its own failure and forwarding continues in software. It is
+            // independent of the userspace GSO/vnet flag above, so a failed offload attempt
+            // does not cost the hardware path too.
+            concord_platform::npu_tun::sync_device(tun.name());
         }
         Ok(tun)
     }

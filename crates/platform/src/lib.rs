@@ -15,6 +15,7 @@ mod limits;
 mod mem;
 pub mod mmap;
 mod native;
+pub mod npu_tun;
 mod netinfo;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod nosplice;
