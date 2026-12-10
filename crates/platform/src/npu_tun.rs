@@ -22,7 +22,9 @@ mod linux {
     /// `/dev/zx279133-ctl`, the ZTE NPU control node.
     const CTRL_DEVICE: &str = "/dev/zx279133-ctl";
     /// `_IOWR('N', 0x0a, struct zte_npu_tun_op_req[608])`, from `zte_npu_ctl.h`.
-    const IOC_TUN_OP: libc::c_ulong = 0xc260_4e0a;
+    // `libc::Ioctl` is `c_ulong` on glibc and `c_int` on musl, so the constant is declared
+    // platform-agnostic and cast at the call site.
+    const IOC_TUN_OP: u64 = 0xc260_4e0a;
     /// UAPI version the driver accepts for this op.
     const UAPI_VERSION: u32 = 2;
     /// `zteNPUTunOpSetCmd`: the command payload is `dev=<name>`.
@@ -158,7 +160,7 @@ mod linux {
 
         // SAFETY: the request is a live `NpuTunOpReq` the driver only reads for this op, and
         // `IOC_TUN_OP` encodes exactly its size and direction.
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), IOC_TUN_OP, &mut request) };
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), IOC_TUN_OP as _, &mut request) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
